@@ -278,18 +278,33 @@ namespace VisualMusic.Tests
 
         static void RunSta(Action body)
         {
-            Exception caught = null;
-            var thread = new Thread(() =>
+            var prevProject = KeyframeService.Project;
+            var prevTrackIds = KeyframeService.SelectedTrackIds;
+            var prevUndo = KeyframeService.RequestUndoSnapshot;
+            KeyframeService.Project = null;
+            KeyframeService.SelectedTrackIds = Array.Empty<int>();
+            KeyframeService.RequestUndoSnapshot = null;
+            try
             {
-                try { body(); }
-                catch (Exception ex) { caught = ex; }
-                finally { Dispatcher.CurrentDispatcher.InvokeShutdown(); }
-            });
-            thread.SetApartmentState(ApartmentState.STA);
-            thread.Start();
-            thread.Join();
-            if (caught != null)
-                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(caught).Throw();
+                Exception caught = null;
+                var thread = new Thread(() =>
+                {
+                    try { body(); }
+                    catch (Exception ex) { caught = ex; }
+                    finally { Dispatcher.CurrentDispatcher.InvokeShutdown(); }
+                });
+                thread.SetApartmentState(ApartmentState.STA);
+                thread.Start();
+                thread.Join();
+                if (caught != null)
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(caught).Throw();
+            }
+            finally
+            {
+                KeyframeService.Project = prevProject;
+                KeyframeService.SelectedTrackIds = prevTrackIds;
+                KeyframeService.RequestUndoSnapshot = prevUndo;
+            }
         }
 
         static Window HostInHiddenWindow(FrameworkElement content)
@@ -696,6 +711,181 @@ namespace VisualMusic.Tests
                 Assert.Null(vm.ModEntries);
                 Assert.Equal(-1, vm.ModEntryIndex);
                 Assert.False(vm.ModEntryDetailsVisible);
+            }
+            finally
+            {
+                Project.SetDrawHost(null);
+                TrackView.NumTracks = previousNumTracks;
+            }
+        }
+
+        [Fact]
+        public void Multi_select_style_type_switch_shows_merged_inactive_style_and_mod_entries()
+        {
+            var previousNumTracks = TrackView.NumTracks;
+            Project.SetDrawHost(new FakeSongDrawHost());
+            try
+            {
+                RunSta(() =>
+                {
+                    var project = ProjectWithTracks(3);
+                    var t1Style = project.TrackViews[1].TrackProps.StyleProps;
+                    var t2Style = project.TrackViews[2].TrackProps.StyleProps;
+                    // Both start as Default, so neither Bar nor Line is active when initially merged.
+                    t1Style.Type = NoteStyleType.Default;
+                    t2Style.Type = NoteStyleType.Default;
+
+                    t1Style.GetLineStyle().LineWidth = 5;
+                    t1Style.GetLineStyle().Continuous = true;
+                    t1Style.GetLineStyle().AddModEntry(true);
+                    t1Style.GetLineStyle().AddModEntry(false); // 2 entries, selected index 0
+
+                    t2Style.GetLineStyle().LineWidth = 30;
+                    t2Style.GetLineStyle().Continuous = false;
+                    // 0 Line mod entries on track 2
+
+                    t1Style.GetBarStyle().AddModEntry(true);
+                    t1Style.GetBarStyle().SelectedModEntry.SquareAspect = true;
+                    t2Style.GetBarStyle().AddModEntry(true);
+                    t2Style.GetBarStyle().SelectedModEntry.SquareAspect = false;
+
+                    var (vm, select) = CreateWiredVm(project);
+                    var tab = new StyleTab { DataContext = vm };
+                    var win = HostInHiddenWindow(tab);
+                    try
+                    {
+                        var combo = (ComboBox)tab.FindName("modEntryCombo");
+                        var sqCb = FindLogicalChildren<CheckBox>(tab)
+                            .First(c => Keyframing.GetPropertyId(c) == "ModSquareAspect");
+                        select(new[] { 1, 2 });
+
+                        // Switching Default -> Line must reveal merged Line props and disabled mod combo (2 vs 0 entries).
+                        vm.StyleTypeIndex = (int)NoteStyleType.Line;
+                        FlushDispatcher();
+                        Assert.True(vm.LineStyleVisible);
+                        Assert.Null(vm.LineWidth);
+                        Assert.Null(vm.Continuous);
+                        Assert.True(vm.ModulationVisible);
+                        Assert.False(vm.ModEntryComboEnabled);
+                        Assert.False(combo.IsEnabled);
+                        Assert.Null(vm.ModEntries);
+                        Assert.Equal(-1, combo.SelectedIndex);
+                        Assert.False(vm.ModEntryDetailsVisible);
+
+                        // Switching Line -> Bar must reveal merged Bar mod entry (1 vs 1 entry, mixed SquareAspect).
+                        vm.StyleTypeIndex = (int)NoteStyleType.Bar;
+                        FlushDispatcher();
+                        Assert.False(vm.LineStyleVisible);
+                        Assert.True(vm.ModulationVisible);
+                        Assert.True(vm.ModEntryComboEnabled);
+                        Assert.True(combo.IsEnabled);
+                        Assert.Equal(0, combo.SelectedIndex);
+                        Assert.Same(combo.Items[0], combo.SelectedItem);
+                        Assert.True(vm.ModEntryDetailsVisible);
+                        Assert.Null(sqCb.IsChecked);
+                    }
+                    finally
+                    {
+                        win.Close();
+                        FlushDispatcher();
+                    }
+                });
+            }
+            finally
+            {
+                Project.SetDrawHost(null);
+                TrackView.NumTracks = previousNumTracks;
+            }
+        }
+
+        [Fact]
+        public void MergeTrackProps_out_of_bounds_selected_mod_entry_index_does_not_throw()
+        {
+            var previousNumTracks = TrackView.NumTracks;
+            Project.SetDrawHost(new FakeSongDrawHost());
+            try
+            {
+                var project = ProjectWithTracks(3);
+                for (int i = 1; i <= 2; i++)
+                {
+                    project.TrackViews[i].TrackProps.StyleProps.Type = NoteStyleType.Bar;
+                    project.TrackViews[i].TrackProps.StyleProps.GetBarStyle().SelectedModEntryIndex = 2;
+                }
+
+                var merged = project.MergeTrackProps(new[] { 1, 2 });
+                Assert.NotNull(merged);
+                Assert.Null(merged.StyleProps.GetBarStyle().SelectedModEntry);
+            }
+            finally
+            {
+                Project.SetDrawHost(null);
+                TrackView.NumTracks = previousNumTracks;
+            }
+        }
+
+        [Fact]
+        public void UpdateLiveMergedProps_skips_mod_entries_refresh_unless_structure_changes()
+        {
+            var previousNumTracks = TrackView.NumTracks;
+            Project.SetDrawHost(new FakeSongDrawHost());
+            try
+            {
+                RunSta(() =>
+                {
+                    var project = ProjectWithTracks(3);
+                    var t1Style = project.TrackViews[1].TrackProps.StyleProps;
+                    var t2Style = project.TrackViews[2].TrackProps.StyleProps;
+                    t1Style.Type = NoteStyleType.Line;
+                    t2Style.Type = NoteStyleType.Line;
+                    t1Style.GetLineStyle().AddModEntry(true);
+                    t2Style.GetLineStyle().AddModEntry(true);
+                    t1Style.GetBarStyle().AddModEntry(true);
+                    t2Style.GetBarStyle().AddModEntry(true);
+
+                    var (vm, select) = CreateWiredVm(project);
+                    var tab = new StyleTab { DataContext = vm };
+                    var win = HostInHiddenWindow(tab);
+                    try
+                    {
+                        var combo = (ComboBox)tab.FindName("modEntryCombo");
+                        select(new[] { 1, 2 });
+                        var initialItemsSource = combo.ItemsSource;
+                        var initialSelectedItem = combo.SelectedItem;
+
+                        var raised = new List<string>();
+                        vm.PropertyChanged += (_, e) => raised.Add(e.PropertyName);
+
+                        // Value-only keyframe update on multi-select: sliders update, combo is not torn down.
+                        t1Style.GetLineStyle().SelectedModEntry.XOrigin = 0.25f;
+                        t2Style.GetLineStyle().SelectedModEntry.XOrigin = 0.25f;
+                        vm.UpdateLiveMergedProps(project.MergeTrackProps(new[] { 1, 2 }));
+                        FlushDispatcher();
+
+                        Assert.Equal(0.25, vm.ModXOrigin);
+                        Assert.DoesNotContain(nameof(TrackPropsViewModel.ModEntries), raised);
+                        Assert.DoesNotContain(nameof(TrackPropsViewModel.ModEntryIndex), raised);
+                        Assert.Same(initialItemsSource, combo.ItemsSource);
+                        Assert.Same(initialSelectedItem, combo.SelectedItem);
+
+                        // StyleTypeIndex keyframe switches Line -> Bar: mod combo must refresh cleanly.
+                        raised.Clear();
+                        t1Style.Type = NoteStyleType.Bar;
+                        t2Style.Type = NoteStyleType.Bar;
+                        vm.UpdateLiveMergedProps(project.MergeTrackProps(new[] { 1, 2 }));
+                        FlushDispatcher();
+
+                        Assert.Contains(nameof(TrackPropsViewModel.ModEntries), raised);
+                        Assert.Contains(nameof(TrackPropsViewModel.ModEntryIndex), raised);
+                        Assert.Equal(0, combo.SelectedIndex);
+                        Assert.Same(combo.Items[0], combo.SelectedItem);
+                        Assert.Same(combo.Items[0], combo.SelectionBoxItem);
+                    }
+                    finally
+                    {
+                        win.Close();
+                        FlushDispatcher();
+                    }
+                });
             }
             finally
             {

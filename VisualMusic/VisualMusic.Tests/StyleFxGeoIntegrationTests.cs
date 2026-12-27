@@ -2251,7 +2251,7 @@ namespace VisualMusic.Tests
                 project.NormSongPos = 0.5;
 
                 // Test both default ViewWidthQn (VertWidthScale == 1) and per-track ViewWidthQn
-                // (VertWidthScale == 2): Bar.fx must scale worldSize.x by VertWidthScale and keep
+                // (VertWidthScale == 1.6): Bar.fx must scale worldSize.x by VertWidthScale and keep
                 // worldSize.y unscaled so the end-caps stay circular at any width scale.
                 foreach (float viewWidthQn in new[] { 16f, 10f })
                 {
@@ -2711,6 +2711,83 @@ namespace VisualMusic.Tests
             finally
             {
                 NoteStyle_Line.SetHardwareTessellation(true);
+                NoteStyle.SetContent(null);
+                NoteStyle.SetProject(null);
+                NoteStyle.SetGraphicsDevice(null);
+                cm?.Dispose();
+                gds?.Release(disposing: true);
+                if (hwnd != IntPtr.Zero)
+                    DestroyWindow(hwnd);
+                TrackView.NumTracks = previousNumTracks;
+                Project.SetDrawHost(null);
+            }
+        }
+
+        [Fact]
+        [Trait("Category", "Integration")]
+        public void SquareAspect_zero_start_and_stop_does_not_leak_plateau_artifact()
+        {
+            string contentRoot = EnsureContentRoot();
+            Project.SetDrawHost(new FakeSongDrawHost());
+            var previousNumTracks = TrackView.NumTracks;
+            IntPtr hwnd = IntPtr.Zero;
+            GraphicsDeviceService gds = null;
+            ContentManager cm = null;
+            try
+            {
+                var project = BuildSingleNoteProject(durationTicks: 2400, pitchHalfSpan: 2);
+                project.CreateTrackViews(2, eraseCurrent: true);
+                var track = project.TrackViews[1];
+                track.TrackProps.StyleProps.Type = NoteStyleType.Bar;
+                var barStyle = track.TrackProps.StyleProps.GetBarStyle();
+                barStyle.AddModEntry(selectItem: true, "ZeroRange");
+                var mod = barStyle.SelectedModEntry;
+                mod.XOrigin = 0.5f;
+                mod.YOrigin = 0.5f;
+                mod.XOriginEnable = true;
+                mod.YOriginEnable = false;
+                mod.SquareAspect = true;
+                mod.ColorDestEnable = true;
+                mod.ColorDest = Microsoft.Xna.Framework.Color.Red;
+                mod.Start = 0;
+                mod.Stop = 0;
+                mod.FadeIn = 0;
+                mod.FadeOut = 0;
+                mod.DiscardAfterStop = true;
+                ApplyFlatWhiteMaterialAndLight(project, track);
+
+                hwnd = CreateHostWindow();
+                gds = GraphicsDeviceService.AddRef(hwnd, 64, 64);
+                var svc = new ServiceContainer();
+                svc.AddService<IGraphicsDeviceService>(gds);
+                cm = new ContentManager(svc, contentRoot);
+
+                NoteStyle.SetGraphicsDevice(gds.GraphicsDevice);
+                NoteStyle.SInitAllStyles();
+                NoteStyle.SetContent(cm);
+                NoteStyle.SetProject(project);
+                project.NormSongPos = 0.5;
+
+                // With Start == Stop == 0 and DiscardAfterStop == true, even the SquareAspect
+                // plateau where interpolant == 0 must be discarded rather than dividing 0/0 -> 1.
+                var discarded = RenderSquareAspectTrack(gds, project, track, true, out int w, out int h);
+                var db = LitBounds(discarded, w, h);
+                Assert.True(db.MaxX < 0, $"expected empty render for Start=Stop=0 with discard, got bounds {db}");
+
+                // With DiscardAfterStop == false, the entire bar (including the plateau) must stay
+                // unmodulated white rather than turning red.
+                mod.DiscardAfterStop = false;
+                var kept = RenderSquareAspectTrack(gds, project, track, true, out w, out h);
+                var kb = LitBounds(kept, w, h);
+                Assert.True(kb.MaxX > kb.MinX, "expected visible bar when DiscardAfterStop is false");
+                int midX = (kb.MinX + kb.MaxX) / 2;
+                int midY = (kb.MinY + kb.MaxY) / 2;
+                var centerPixel = kept[midY * w + midX];
+                Assert.True(centerPixel.G >= 240 && centerPixel.B >= 240,
+                    $"plateau center should stay unmodulated white, got ({centerPixel.R},{centerPixel.G},{centerPixel.B})");
+            }
+            finally
+            {
                 NoteStyle.SetContent(null);
                 NoteStyle.SetProject(null);
                 NoteStyle.SetGraphicsDevice(null);

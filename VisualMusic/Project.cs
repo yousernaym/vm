@@ -1578,31 +1578,24 @@ namespace VisualMusic
 
                     object subMerge = MergeObjects(firstValue, secondValue);
                     propertyInfo.SetValue(first, subMerge);
-                    if (propertyInfo.Name == "Type" && subMerge != null && (NoteStyleType)subMerge != NoteStyleType.Default)
+                    if (propertyInfo.Name == "Type" && propertyInfo.DeclaringType == typeof(StyleProps))
                     {
-                        if (propertyInfo.DeclaringType == typeof(StyleProps)) //parent type
-                        {
-                            // SelectedStyle is internal, so the public-property walk never recurses
-                            // into Bar/Line. Merge it here so mixed line controls (width, type, etc.)
-                            // blank instead of showing the first track's values.
-                            NoteStyle firstStyle = ((StyleProps)first).SelectedStyle;
-                            NoteStyle secondStyle = ((StyleProps)second).SelectedStyle;
-                            if (firstStyle != null && secondStyle != null)
-                            {
-                                if (firstStyle.ModEntries == null || secondStyle.ModEntries == null || firstStyle.ModEntries.Count != secondStyle.ModEntries.Count)
-                                {
-                                    firstStyle.ModEntries = null;
-                                    firstStyle.SelectedModEntryIndex = null;
-                                }
-                                MergeObjects(firstStyle, secondStyle);
-                            }
-                        }
+                        // _styles / SelectedStyle are non-public, so the public-property walk never
+                        // recurses into Bar/Line. Merge both concrete styles up front so switching
+                        // StyleTypeIndex while multi-selected never reveals Track 1's unmerged style
+                        // or modulation entries.
+                        var firstStyleProps = (StyleProps)first;
+                        var secondStyleProps = (StyleProps)second;
+                        MergeNoteStyle(firstStyleProps.GetBarStyle(), secondStyleProps.GetBarStyle());
+                        MergeNoteStyle(firstStyleProps.GetLineStyle(), secondStyleProps.GetLineStyle());
                     }
                     else if (propertyInfo.Name == "SelectedModEntryIndex" && subMerge != null && (int)subMerge != -1)
                     {
                         var firstStyle = (NoteStyle)first;
                         var secondStyle = (NoteStyle)second;
-                        if (firstStyle.ModEntries != null && secondStyle.ModEntries != null)
+                        int idx = (int)subMerge;
+                        if (firstStyle.ModEntries != null && secondStyle.ModEntries != null
+                            && idx >= 0 && idx < firstStyle.ModEntries.Count && idx < secondStyle.ModEntries.Count)
                             firstStyle.SelectedModEntry = (NoteStyleMod)MergeObjects(firstStyle.SelectedModEntry, secondStyle.SelectedModEntry);
                     }
                 }
@@ -1612,6 +1605,18 @@ namespace VisualMusic
                 return first;
             else
                 return null;
+        }
+
+        void MergeNoteStyle(NoteStyle firstStyle, NoteStyle secondStyle)
+        {
+            if (firstStyle == null || secondStyle == null) return;
+            if (firstStyle.ModEntries == null || secondStyle.ModEntries == null
+                || firstStyle.ModEntries.Count != secondStyle.ModEntries.Count)
+            {
+                firstStyle.ModEntries = null;
+                firstStyle.SelectedModEntryIndex = null;
+            }
+            MergeObjects(firstStyle, secondStyle);
         }
 
         public double TicksToSeconds(double ticks)

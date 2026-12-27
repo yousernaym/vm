@@ -316,7 +316,7 @@ float getInterpolant(ModEntry modEntry, float2 normPos, float2 normPosGradient, 
 	bool discardAfterStop = !modEntry.Invert && modEntry.DiscardAfterStop;
 	if (interpolant < modEntry.Start || (modEntry.Start > 0 && interpolant <= modEntry.Start))
 		return discardBeforeStart ? -1 : 0;
-	if (interpolant > modEntry.Stop || (modEntry.Stop > modEntry.Start && interpolant >= modEntry.Stop))
+	if (interpolant >= modEntry.Stop)
 		return discardAfterStop ? -1 : 0;
 			
 	interpolant -= modEntry.Start;

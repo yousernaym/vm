@@ -391,7 +391,8 @@ namespace VisualMusic.ViewModels
                 foreach (var item in TrackList.SelectedItems)
                 {
                     var ns = item.TrackView.TrackProps.ActiveNoteStyle;
-                    if (ns != null) ns.SelectedModEntryIndex = idx;
+                    if (ns != null && ns.ModEntries != null && idx < ns.ModEntries.Count)
+                        ns.SelectedModEntryIndex = idx;
                 }
                 OnTrackListSelectionChanged();
             };
@@ -610,10 +611,7 @@ namespace VisualMusic.ViewModels
             if (ShowSongProps)
                 SongProps.RefreshLiveValues();
             if (ShowTrackProps && Project?.HasTrackKeyframes == true)
-            {
-                SelectedTrackProps.MergedProps = Project.MergeTrackProps(_lastSelectedIndices);
-                SelectedTrackProps.RefreshLiveValues();
-            }
+                SelectedTrackProps.UpdateLiveMergedProps(Project.MergeTrackProps(_lastSelectedIndices));
             // Drive per-frame refresh for control coloring and the diamond panel
             Keyframes.KeyframeService.RaiseRefresh();
         }

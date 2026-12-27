@@ -24,6 +24,29 @@ namespace VisualMusic.ViewModels
             }
         }
 
+        /// <summary>
+        /// Updates the merged snapshot on a per-frame playback/scrub tick and pushes live keyframed
+        /// values to the UI. Only rebuilds the modulation-entry ComboBox when the active style type
+        /// or entry list shape/selection actually changed, avoiding per-frame selection churn while
+        /// keeping StyleTypeIndex keyframes working.
+        /// </summary>
+        public void UpdateLiveMergedProps(TrackProps props)
+        {
+            var prevType = SP?.Type;
+            var prevModCount = AS?.ModEntries?.Count;
+            var prevModIdx = AS?.SelectedModEntryIndex;
+            _mergedProps = props;
+            bool modStructureChanged = SP?.Type != prevType
+                || AS?.ModEntries?.Count != prevModCount
+                || AS?.SelectedModEntryIndex != prevModIdx;
+            if (modStructureChanged)
+            {
+                OnPropertyChanged(nameof(ModulationVisible));
+                RefreshModEntries();
+            }
+            RefreshLiveValues();
+        }
+
         // ---- Write-back callbacks (set by MainViewModel) ----
 
         /// <summary>Apply a mutation to all selected TrackProps, then repaint.</summary>
