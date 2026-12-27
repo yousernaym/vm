@@ -59,6 +59,7 @@ struct LegacyVSInput
 	float2 normPos : POSITION2;
 	float2 texCoords : TEXCOORD0;
 	float2 texCoords2 : TEXCOORD1;
+	float noteLength : TEXCOORD2;
 };
 
 LineOutput LegacyVS(LegacyVSInput input)
@@ -82,8 +83,7 @@ LineOutput LegacyVS(LegacyVSInput input)
 	output.center = center;
 	output.rawPos = rawPos;
 	output.normPos = input.normPos;
-	// The legacy vertex format never carried the note's world length.
-	output.worldSize = float2(0, Radius * 2);
+	output.worldSize = float2(input.noteLength * VertWidthScale, Radius * 2);
 	output.pos = float4(rawPos.xy, 0, 1);
 	output.pos = wvpTransform(output.pos, 1);
 	output.texCoords = input.texCoords - TexScrollOffset;

@@ -2049,5 +2049,678 @@ namespace VisualMusic.Tests
                 Project.SetDrawHost(null);
             }
         }
+
+        static Project BuildSingleNoteProject(int durationTicks, int pitchHalfSpan)
+        {
+            const int centerTick = 3840;
+            const int pitch = 70;
+            var song = new Song
+            {
+                TicksPerBeat = 480,
+                TempoEvents = new List<TempoEvent> { new TempoEvent(0, 120.0) },
+                Tracks = new List<Track>
+                {
+                    new Track { Length = 7680 },
+                    new Track
+                    {
+                        Length = 7680,
+                        Notes = new List<Note>
+                        {
+                            new Note
+                            {
+                                start = centerTick - durationTicks / 2,
+                                stop = centerTick + durationTicks / 2,
+                                channel = 0,
+                                pitch = pitch,
+                                velocity = 100,
+                            },
+                        },
+                    },
+                },
+                SongLengthT = 7680,
+            };
+            var project = new Project { Notes = song };
+            project.Props.MinPitch = pitch - pitchHalfSpan;
+            project.Props.MaxPitch = pitch + pitchHalfSpan;
+            return project;
+        }
+
+        static void ApplyFlatWhiteMaterialAndLight(Project project, TrackView track)
+        {
+            var globalMat = project.GlobalTrackProps.MaterialProps;
+            globalMat.Hue = 0;
+            globalMat.Transp = 1;
+            globalMat.Normal.Sat = 0;
+            globalMat.Normal.Lum = 1;
+            globalMat.Hilited.Sat = 0;
+            globalMat.Hilited.Lum = 1;
+            globalMat.TexProps.DisableTexture = true;
+
+            var trackMat = track.TrackProps.MaterialProps;
+            trackMat.Transp = 1;
+            trackMat.Normal.Sat = 0;
+            trackMat.Normal.Lum = 2;
+            trackMat.Hilited.Sat = 0;
+            trackMat.Hilited.Lum = 2;
+            trackMat.TexProps.DisableTexture = true;
+
+            var light = project.GlobalTrackProps.LightProps;
+            light.AmbientAmount = 1;
+            light.AmbientColor = Microsoft.Xna.Framework.Color.White;
+            light.DiffuseAmount = 0;
+            light.SpecAmount = 0;
+            light.MasterAmount = 1;
+            light.MasterColor = Microsoft.Xna.Framework.Color.White;
+            track.TrackProps.LightProps.UseGlobalLight = true;
+        }
+
+        static Microsoft.Xna.Framework.Color[] RenderSquareAspectTrack(
+            GraphicsDeviceService gds, Project project, TrackView track,
+            bool hardwareTessellation, out int width, out int height)
+        {
+            // Exact 16:9 matches Camera's default XYRatio so world X and Y map 1:1 to pixels.
+            width = 800;
+            height = 450;
+            NoteStyle_Line.SetHardwareTessellation(hardwareTessellation);
+            using var target = new RenderTarget2D(gds.GraphicsDevice, width, height, false,
+                SurfaceFormat.Color, DepthFormat.Depth24Stencil8);
+            using var depthStencil = new DepthStencilState
+            {
+                StencilEnable = true,
+                StencilFunction = CompareFunction.Greater,
+                StencilPass = StencilOperation.Replace,
+                ReferenceStencil = 1,
+            };
+            var oldDepthStencil = gds.GraphicsDevice.DepthStencilState;
+            var oldBlendState = gds.GraphicsDevice.BlendState;
+            gds.GraphicsDevice.SetRenderTarget(target);
+            gds.GraphicsDevice.RasterizerState = RasterizerState.CullNone;
+            gds.GraphicsDevice.BlendState = BlendState.AlphaBlend;
+            gds.GraphicsDevice.DepthStencilState = depthStencil;
+            gds.GraphicsDevice.Clear(ClearOptions.Target | ClearOptions.DepthBuffer
+                | ClearOptions.Stencil, Microsoft.Xna.Framework.Color.Transparent, 1, 0);
+            try
+            {
+                track.DrawTrack(project.GlobalTrackProps, defaultStyle: false);
+            }
+            finally
+            {
+                gds.GraphicsDevice.SetRenderTarget(null);
+                gds.GraphicsDevice.DepthStencilState = oldDepthStencil;
+                gds.GraphicsDevice.BlendState = oldBlendState;
+            }
+            var pixels = new Microsoft.Xna.Framework.Color[width * height];
+            target.GetData(pixels);
+            return pixels;
+        }
+
+        static (int MinX, int MaxX, int MinY, int MaxY) LitBounds(
+            Microsoft.Xna.Framework.Color[] pixels, int width, int height, byte threshold = 16)
+        {
+            int minX = width, maxX = -1, minY = height, maxY = -1;
+            for (int y = 0; y < height; y++)
+            {
+                for (int x = 0; x < width; x++)
+                {
+                    var p = pixels[y * width + x];
+                    if (p.R < threshold && p.G < threshold && p.B < threshold)
+                        continue;
+                    minX = Math.Min(minX, x);
+                    maxX = Math.Max(maxX, x);
+                    minY = Math.Min(minY, y);
+                    maxY = Math.Max(maxY, y);
+                }
+            }
+            return (minX, maxX, minY, maxY);
+        }
+
+        static (int First, int Last) RowLitSpan(
+            Microsoft.Xna.Framework.Color[] pixels, int width, int row, byte threshold = 16)
+        {
+            int first = width, last = -1;
+            for (int x = 0; x < width; x++)
+            {
+                var p = pixels[row * width + x];
+                if (p.R < threshold && p.G < threshold && p.B < threshold)
+                    continue;
+                first = Math.Min(first, x);
+                last = Math.Max(last, x);
+            }
+            return (first, last);
+        }
+
+        static (int First, int Last) ColLitSpan(
+            Microsoft.Xna.Framework.Color[] pixels, int width, int height, int col, byte threshold = 16)
+        {
+            int first = height, last = -1;
+            for (int y = 0; y < height; y++)
+            {
+                var p = pixels[y * width + col];
+                if (p.R < threshold && p.G < threshold && p.B < threshold)
+                    continue;
+                first = Math.Min(first, y);
+                last = Math.Max(last, y);
+            }
+            return (first, last);
+        }
+
+        [Fact]
+        [Trait("Category", "Integration")]
+        public void SquareAspect_wide_bar_forms_half_circle_ends_and_tracks_width_scale()
+        {
+            string contentRoot = EnsureContentRoot();
+            Project.SetDrawHost(new FakeSongDrawHost());
+            var previousNumTracks = TrackView.NumTracks;
+            IntPtr hwnd = IntPtr.Zero;
+            GraphicsDeviceService gds = null;
+            ContentManager cm = null;
+            try
+            {
+                var project = BuildSingleNoteProject(durationTicks: 2400, pitchHalfSpan: 2);
+                project.CreateTrackViews(2, eraseCurrent: true);
+                var track = project.TrackViews[1];
+                track.TrackProps.StyleProps.Type = NoteStyleType.Bar;
+                var barStyle = track.TrackProps.StyleProps.GetBarStyle();
+                barStyle.AddModEntry(selectItem: true, "Round");
+                var mod = barStyle.SelectedModEntry;
+                mod.XOrigin = 0.5f;
+                mod.YOrigin = 0.5f;
+                mod.XOriginEnable = true;
+                mod.YOriginEnable = true;
+                mod.CombineXY = 1; // x^2 + y^2
+                mod.SquareAspect = true;
+                mod.ColorDestEnable = true;
+                mod.ColorDest = Microsoft.Xna.Framework.Color.White;
+                mod.Start = 0;
+                mod.Stop = 1;
+                mod.FadeIn = 0;
+                mod.FadeOut = 0;
+                mod.DiscardAfterStop = true;
+                ApplyFlatWhiteMaterialAndLight(project, track);
+
+                hwnd = CreateHostWindow();
+                gds = GraphicsDeviceService.AddRef(hwnd, 64, 64);
+                var svc = new ServiceContainer();
+                svc.AddService<IGraphicsDeviceService>(gds);
+                cm = new ContentManager(svc, contentRoot);
+
+                NoteStyle.SetGraphicsDevice(gds.GraphicsDevice);
+                NoteStyle.SInitAllStyles();
+                NoteStyle.SetContent(cm);
+                NoteStyle.SetProject(project);
+                project.NormSongPos = 0.5;
+
+                // Test both default ViewWidthQn (VertWidthScale == 1) and per-track ViewWidthQn
+                // (VertWidthScale == 2): Bar.fx must scale worldSize.x by VertWidthScale and keep
+                // worldSize.y unscaled so the end-caps stay circular at any width scale.
+                foreach (float viewWidthQn in new[] { 16f, 10f })
+                {
+                    track.TrackProps.SpatialProps.ViewWidthQn = viewWidthQn;
+                    var pixels = RenderSquareAspectTrack(gds, project, track, true, out int w, out int h);
+                    var b = LitBounds(pixels, w, h);
+                    int noteW = b.MaxX - b.MinX + 1;
+                    int noteH = b.MaxY - b.MinY + 1;
+                    Assert.True(noteW > noteH * 2, $"expected wide bar, got {noteW}x{noteH}");
+
+                    double r = (b.MaxY - b.MinY) * 0.5;
+                    double cy = (b.MinY + b.MaxY) * 0.5;
+                    for (int y = b.MinY + 4; y <= b.MaxY - 4; y++)
+                    {
+                        var (firstX, lastX) = RowLitSpan(pixels, w, y);
+                        double dy = y - cy;
+                        double expectedInset = r - Math.Sqrt(Math.Max(0, r * r - dy * dy));
+                        double leftInset = firstX - b.MinX;
+                        double rightInset = b.MaxX - lastX;
+                        Assert.True(Math.Abs(leftInset - expectedInset) <= 2.5,
+                            $"viewWidth={viewWidthQn}, y={y}: left inset {leftInset:F1} != circle {expectedInset:F1} (R={r:F1}, W={noteW})");
+                        Assert.True(Math.Abs(rightInset - expectedInset) <= 2.5,
+                            $"viewWidth={viewWidthQn}, y={y}: right inset {rightInset:F1} != circle {expectedInset:F1} (R={r:F1}, W={noteW})");
+                    }
+
+                    // Middle columns (farther than R from both x edges) span the full height.
+                    int midX = (b.MinX + b.MaxX) / 2;
+                    var (midTop, midBot) = ColLitSpan(pixels, w, h, midX);
+                    Assert.Equal(b.MinY, midTop);
+                    Assert.Equal(b.MaxY, midBot);
+                }
+
+                // Sanity check: turning SquareAspect off stretches the same bar into an ellipse
+                // whose horizontal inset near the top/bottom is much larger than a circle's.
+                track.TrackProps.SpatialProps.ViewWidthQn = 16f;
+                mod.SquareAspect = false;
+                var ellipsePixels = RenderSquareAspectTrack(gds, project, track, true, out int ew, out int eh);
+                var eb = LitBounds(ellipsePixels, ew, eh);
+                double er = (eb.MaxY - eb.MinY) * 0.5;
+                int probeY = eb.MinY + (int)(er * 0.35);
+                var (eFirst, _) = RowLitSpan(ellipsePixels, ew, probeY);
+                double eDy = probeY - (eb.MinY + eb.MaxY) * 0.5;
+                double circleInset = er - Math.Sqrt(Math.Max(0, er * er - eDy * eDy));
+                Assert.True((eFirst - eb.MinX) > circleInset * 2.0,
+                    $"without SquareAspect, inset {eFirst - eb.MinX} should be an elongated ellipse (> 2x circle inset {circleInset:F1})");
+            }
+            finally
+            {
+                NoteStyle.SetContent(null);
+                NoteStyle.SetProject(null);
+                NoteStyle.SetGraphicsDevice(null);
+                cm?.Dispose();
+                gds?.Release(disposing: true);
+                if (hwnd != IntPtr.Zero)
+                    DestroyWindow(hwnd);
+                TrackView.NumTracks = previousNumTracks;
+                Project.SetDrawHost(null);
+            }
+        }
+
+        [Fact]
+        [Trait("Category", "Integration")]
+        public void SquareAspect_tall_bar_adapts_y_to_shorter_x_axis()
+        {
+            string contentRoot = EnsureContentRoot();
+            Project.SetDrawHost(new FakeSongDrawHost());
+            var previousNumTracks = TrackView.NumTracks;
+            IntPtr hwnd = IntPtr.Zero;
+            GraphicsDeviceService gds = null;
+            ContentManager cm = null;
+            try
+            {
+                // Short duration + tiny pitch range => bar is taller than it is wide.
+                var project = BuildSingleNoteProject(durationTicks: 480, pitchHalfSpan: 1);
+                project.CreateTrackViews(2, eraseCurrent: true);
+                var track = project.TrackViews[1];
+                track.TrackProps.StyleProps.Type = NoteStyleType.Bar;
+                var barStyle = track.TrackProps.StyleProps.GetBarStyle();
+                barStyle.AddModEntry(selectItem: true, "Round");
+                var mod = barStyle.SelectedModEntry;
+                mod.XOrigin = 0.5f;
+                mod.YOrigin = 0.5f;
+                mod.XOriginEnable = true;
+                mod.YOriginEnable = true;
+                mod.CombineXY = 1; // x^2 + y^2
+                mod.SquareAspect = true;
+                mod.ColorDestEnable = true;
+                mod.ColorDest = Microsoft.Xna.Framework.Color.White;
+                mod.Start = 0;
+                mod.Stop = 1;
+                mod.FadeIn = 0;
+                mod.FadeOut = 0;
+                mod.DiscardAfterStop = true;
+                ApplyFlatWhiteMaterialAndLight(project, track);
+
+                hwnd = CreateHostWindow();
+                gds = GraphicsDeviceService.AddRef(hwnd, 64, 64);
+                var svc = new ServiceContainer();
+                svc.AddService<IGraphicsDeviceService>(gds);
+                cm = new ContentManager(svc, contentRoot);
+
+                NoteStyle.SetGraphicsDevice(gds.GraphicsDevice);
+                NoteStyle.SInitAllStyles();
+                NoteStyle.SetContent(cm);
+                NoteStyle.SetProject(project);
+                project.NormSongPos = 0.5;
+
+                var pixels = RenderSquareAspectTrack(gds, project, track, true, out int w, out int h);
+                var b = LitBounds(pixels, w, h);
+                int noteW = b.MaxX - b.MinX + 1;
+                int noteH = b.MaxY - b.MinY + 1;
+                Assert.True(noteH > noteW * 1.8, $"expected tall bar, got {noteW}x{noteH}");
+
+                double r = (b.MaxX - b.MinX) * 0.5;
+                double cx = (b.MinX + b.MaxX) * 0.5;
+                for (int x = b.MinX + 4; x <= b.MaxX - 4; x++)
+                {
+                    var (firstY, lastY) = ColLitSpan(pixels, w, h, x);
+                    double dx = x - cx;
+                    double expectedInset = r - Math.Sqrt(Math.Max(0, r * r - dx * dx));
+                    double topInset = firstY - b.MinY;
+                    double botInset = b.MaxY - lastY;
+                    Assert.True(Math.Abs(topInset - expectedInset) <= 2.5,
+                        $"x={x}: top inset {topInset:F1} != circle {expectedInset:F1} (R={r:F1}, H={noteH})");
+                    Assert.True(Math.Abs(botInset - expectedInset) <= 2.5,
+                        $"x={x}: bottom inset {botInset:F1} != circle {expectedInset:F1} (R={r:F1}, H={noteH})");
+                }
+
+                // Middle row spans the full width.
+                int midY = (b.MinY + b.MaxY) / 2;
+                var (midLeft, midRight) = RowLitSpan(pixels, w, midY);
+                Assert.Equal(b.MinX, midLeft);
+                Assert.Equal(b.MaxX, midRight);
+            }
+            finally
+            {
+                NoteStyle.SetContent(null);
+                NoteStyle.SetProject(null);
+                NoteStyle.SetGraphicsDevice(null);
+                cm?.Dispose();
+                gds?.Release(disposing: true);
+                if (hwnd != IntPtr.Zero)
+                    DestroyWindow(hwnd);
+                TrackView.NumTracks = previousNumTracks;
+                Project.SetDrawHost(null);
+            }
+        }
+
+        [Fact]
+        [Trait("Category", "Integration")]
+        public void SquareAspect_edge_origins_stay_symmetric_and_nan_free()
+        {
+            string contentRoot = EnsureContentRoot();
+            Project.SetDrawHost(new FakeSongDrawHost());
+            var previousNumTracks = TrackView.NumTracks;
+            IntPtr hwnd = IntPtr.Zero;
+            GraphicsDeviceService gds = null;
+            ContentManager cm = null;
+            try
+            {
+                var project = BuildSingleNoteProject(durationTicks: 2400, pitchHalfSpan: 2);
+                project.CreateTrackViews(2, eraseCurrent: true);
+                var track = project.TrackViews[1];
+                track.TrackProps.StyleProps.Type = NoteStyleType.Bar;
+                var barStyle = track.TrackProps.StyleProps.GetBarStyle();
+                barStyle.AddModEntry(selectItem: true, "HalfRound");
+                var mod = barStyle.SelectedModEntry;
+                mod.YOrigin = 0.5f;
+                mod.XOriginEnable = true;
+                mod.YOriginEnable = true;
+                mod.CombineXY = 1; // x^2 + y^2
+                mod.SquareAspect = true;
+                mod.ColorDestEnable = true;
+                mod.ColorDest = Microsoft.Xna.Framework.Color.White;
+                mod.Start = 0;
+                mod.Stop = 1;
+                mod.FadeIn = 0;
+                mod.FadeOut = 0;
+                mod.DiscardAfterStop = true;
+                ApplyFlatWhiteMaterialAndLight(project, track);
+
+                hwnd = CreateHostWindow();
+                gds = GraphicsDeviceService.AddRef(hwnd, 64, 64);
+                var svc = new ServiceContainer();
+                svc.AddService<IGraphicsDeviceService>(gds);
+                cm = new ContentManager(svc, contentRoot);
+
+                NoteStyle.SetGraphicsDevice(gds.GraphicsDevice);
+                NoteStyle.SInitAllStyles();
+                NoteStyle.SetContent(cm);
+                NoteStyle.SetProject(project);
+                project.NormSongPos = 0.5;
+
+                // Origin.x = 0: flat left edge, circular right end symmetric top-to-bottom.
+                // Previously, missing .x/.y swizzles on distToEdgeFromOrigin broke top/bottom
+                // symmetry whenever Origin != (0.5, 0.5).
+                mod.XOrigin = 0f;
+                var leftFlat = RenderSquareAspectTrack(gds, project, track, true, out int w, out int h);
+                var b0 = LitBounds(leftFlat, w, h);
+                double r0 = (b0.MaxY - b0.MinY) * 0.5;
+                double cy0 = (b0.MinY + b0.MaxY) * 0.5;
+                for (int y = b0.MinY + 4; y <= b0.MaxY - 4; y++)
+                {
+                    var (firstX, lastX) = RowLitSpan(leftFlat, w, y);
+                    double dy = y - cy0;
+                    double expectedInset = r0 - Math.Sqrt(Math.Max(0, r0 * r0 - dy * dy));
+                    Assert.True(Math.Abs(firstX - b0.MinX) <= 1,
+                        $"Origin.x=0, y={y}: left edge should be flat, got {firstX} vs {b0.MinX}");
+                    Assert.True(Math.Abs((b0.MaxX - lastX) - expectedInset) <= 2.5,
+                        $"Origin.x=0, y={y}: right inset {b0.MaxX - lastX} != circle {expectedInset:F1}");
+                }
+
+                // Origin.x = 1: circular left end symmetric top-to-bottom, flat right edge (no 0/0 NaN).
+                mod.XOrigin = 1f;
+                var rightFlat = RenderSquareAspectTrack(gds, project, track, true, out w, out h);
+                var b1 = LitBounds(rightFlat, w, h);
+                double r1 = (b1.MaxY - b1.MinY) * 0.5;
+                double cy1 = (b1.MinY + b1.MaxY) * 0.5;
+                for (int y = b1.MinY + 4; y <= b1.MaxY - 4; y++)
+                {
+                    var (firstX, lastX) = RowLitSpan(rightFlat, w, y);
+                    double dy = y - cy1;
+                    double expectedInset = r1 - Math.Sqrt(Math.Max(0, r1 * r1 - dy * dy));
+                    Assert.True(Math.Abs((firstX - b1.MinX) - expectedInset) <= 2.5,
+                        $"Origin.x=1, y={y}: left inset {firstX - b1.MinX} != circle {expectedInset:F1}");
+                    Assert.True(Math.Abs(b1.MaxX - lastX) <= 1,
+                        $"Origin.x=1, y={y}: right edge should be flat, got {lastX} vs {b1.MaxX}");
+                }
+            }
+            finally
+            {
+                NoteStyle.SetContent(null);
+                NoteStyle.SetProject(null);
+                NoteStyle.SetGraphicsDevice(null);
+                cm?.Dispose();
+                gds?.Release(disposing: true);
+                if (hwnd != IntPtr.Zero)
+                    DestroyWindow(hwnd);
+                TrackView.NumTracks = previousNumTracks;
+                Project.SetDrawHost(null);
+            }
+        }
+
+        [Fact]
+        [Trait("Category", "Integration")]
+        public void SquareAspect_bar_gradient_clamps_long_axis_and_matches_short_axis_rate()
+        {
+            string contentRoot = EnsureContentRoot();
+            Project.SetDrawHost(new FakeSongDrawHost());
+            var previousNumTracks = TrackView.NumTracks;
+            IntPtr hwnd = IntPtr.Zero;
+            GraphicsDeviceService gds = null;
+            ContentManager cm = null;
+            try
+            {
+                var project = BuildSingleNoteProject(durationTicks: 2400, pitchHalfSpan: 2);
+                project.CreateTrackViews(2, eraseCurrent: true);
+                var track = project.TrackViews[1];
+                track.TrackProps.StyleProps.Type = NoteStyleType.Bar;
+                var barStyle = track.TrackProps.StyleProps.GetBarStyle();
+                barStyle.AddModEntry(selectItem: true, "Grad");
+                var mod = barStyle.SelectedModEntry;
+                mod.XOrigin = 0.5f;
+                mod.YOrigin = 0.5f;
+                mod.XOriginEnable = true;
+                mod.YOriginEnable = true;
+                mod.CombineXY = 0; // x + y
+                mod.SquareAspect = true;
+                mod.ColorDestEnable = true;
+                // Base color is white (1,1,1), ColorDest is red (1,0,0), FadeOut=1 makes
+                // getInterpolant return (1 - dist), so G channel equals dist directly (0 at
+                // origin/plateau, 255 at edge).
+                mod.ColorDest = Microsoft.Xna.Framework.Color.Red;
+                mod.Start = 0;
+                mod.Stop = 1;
+                mod.FadeIn = 0;
+                mod.FadeOut = 1;
+                mod.Power = 1;
+                mod.DiscardAfterStop = false;
+                ApplyFlatWhiteMaterialAndLight(project, track);
+
+                hwnd = CreateHostWindow();
+                gds = GraphicsDeviceService.AddRef(hwnd, 64, 64);
+                var svc = new ServiceContainer();
+                svc.AddService<IGraphicsDeviceService>(gds);
+                cm = new ContentManager(svc, contentRoot);
+
+                NoteStyle.SetGraphicsDevice(gds.GraphicsDevice);
+                NoteStyle.SInitAllStyles();
+                NoteStyle.SetContent(cm);
+                NoteStyle.SetProject(project);
+                project.NormSongPos = 0.5;
+
+                var pixels = RenderSquareAspectTrack(gds, project, track, true, out int w, out int h);
+                var b = LitBounds(pixels, w, h);
+                int r = (b.MaxY - b.MinY) / 2;
+                int midY = (b.MinY + b.MaxY) / 2;
+                int midX = (b.MinX + b.MaxX) / 2;
+                Assert.True(b.MaxX - b.MinX > r * 4, "bar should have a wide middle plateau");
+
+                // Anywhere >= R pixels from the left/right edges along the vertical center,
+                // normalized distance from origin is 0 (i.e. normDistFromEdge == 1) -> G == 0.
+                for (int x = b.MinX + r + 2; x <= b.MaxX - r - 2; x++)
+                {
+                    byte g = pixels[midY * w + x].G;
+                    Assert.True(g <= 4, $"plateau pixel at x={x} should have G≈0, got {g}");
+                }
+
+                // At equal pixel distances d < R from the left, right, top, and bottom edges along
+                // the centerlines, the gradient value must match (same rate of change on both axes).
+                for (int d = 4; d <= r - 4; d += 4)
+                {
+                    byte gLeft = pixels[midY * w + (b.MinX + d)].G;
+                    byte gRight = pixels[midY * w + (b.MaxX - d)].G;
+                    byte gTop = pixels[(b.MinY + d) * w + midX].G;
+                    byte gBot = pixels[(b.MaxY - d) * w + midX].G;
+                    Assert.True(Math.Abs(gLeft - gTop) <= 12,
+                        $"d={d}: left G={gLeft} != top G={gTop}");
+                    Assert.True(Math.Abs(gRight - gBot) <= 12,
+                        $"d={d}: right G={gRight} != bottom G={gBot}");
+                }
+            }
+            finally
+            {
+                NoteStyle.SetContent(null);
+                NoteStyle.SetProject(null);
+                NoteStyle.SetGraphicsDevice(null);
+                cm?.Dispose();
+                gds?.Release(disposing: true);
+                if (hwnd != IntPtr.Zero)
+                    DestroyWindow(hwnd);
+                TrackView.NumTracks = previousNumTracks;
+                Project.SetDrawHost(null);
+            }
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        [Trait("Category", "Integration")]
+        public void SquareAspect_line_forms_half_circle_ends_for_wide_and_short_notes(bool hardwareTessellation)
+        {
+            string contentRoot = EnsureContentRoot();
+            Project.SetDrawHost(new FakeSongDrawHost());
+            var previousNumTracks = TrackView.NumTracks;
+            IntPtr hwnd = IntPtr.Zero;
+            GraphicsDeviceService gds = null;
+            ContentManager cm = null;
+            try
+            {
+                // 1) Wide line note (length > line width): circular left/right caps.
+                var wideProject = BuildSingleNoteProject(durationTicks: 2400, pitchHalfSpan: 5);
+                wideProject.CreateTrackViews(2, eraseCurrent: true);
+                var wideTrack = wideProject.TrackViews[1];
+                wideTrack.TrackProps.StyleProps.Type = NoteStyleType.Line;
+                var wideLine = wideTrack.TrackProps.StyleProps.GetLineStyle();
+                wideLine.LineWidth = 60;
+                wideLine.HlSize = 0;
+                wideLine.AddModEntry(selectItem: true, "Round");
+                var wideMod = wideLine.SelectedModEntry;
+                wideMod.XOrigin = 0.5f;
+                wideMod.YOrigin = 0.5f;
+                wideMod.XOriginEnable = true;
+                wideMod.YOriginEnable = true;
+                wideMod.CombineXY = 1; // x^2 + y^2
+                wideMod.SquareAspect = true;
+                wideMod.ColorDestEnable = true;
+                wideMod.ColorDest = Microsoft.Xna.Framework.Color.White;
+                wideMod.Start = 0;
+                wideMod.Stop = 1;
+                wideMod.FadeIn = 0;
+                wideMod.FadeOut = 0;
+                wideMod.DiscardAfterStop = true;
+                ApplyFlatWhiteMaterialAndLight(wideProject, wideTrack);
+
+                // 2) Short/tall line note (length < line width): circular top/bottom caps.
+                var shortProject = BuildSingleNoteProject(durationTicks: 480, pitchHalfSpan: 5);
+                shortProject.CreateTrackViews(2, eraseCurrent: true);
+                var shortTrack = shortProject.TrackViews[1];
+                shortTrack.TrackProps.StyleProps.Type = NoteStyleType.Line;
+                var shortLine = shortTrack.TrackProps.StyleProps.GetLineStyle();
+                shortLine.LineWidth = 140;
+                shortLine.HlSize = 0;
+                shortLine.AddModEntry(selectItem: true, "Round");
+                var shortMod = shortLine.SelectedModEntry;
+                shortMod.XOrigin = 0.5f;
+                shortMod.YOrigin = 0.5f;
+                shortMod.XOriginEnable = true;
+                shortMod.YOriginEnable = true;
+                shortMod.CombineXY = 1; // x^2 + y^2
+                shortMod.SquareAspect = true;
+                shortMod.ColorDestEnable = true;
+                shortMod.ColorDest = Microsoft.Xna.Framework.Color.White;
+                shortMod.Start = 0;
+                shortMod.Stop = 1;
+                shortMod.FadeIn = 0;
+                shortMod.FadeOut = 0;
+                shortMod.DiscardAfterStop = true;
+                ApplyFlatWhiteMaterialAndLight(shortProject, shortTrack);
+
+                hwnd = CreateHostWindow();
+                gds = GraphicsDeviceService.AddRef(hwnd, 64, 64);
+                var svc = new ServiceContainer();
+                svc.AddService<IGraphicsDeviceService>(gds);
+                cm = new ContentManager(svc, contentRoot);
+
+                NoteStyle.SetGraphicsDevice(gds.GraphicsDevice);
+                NoteStyle.SInitAllStyles();
+                NoteStyle.SetContent(cm);
+
+                NoteStyle.SetProject(wideProject);
+                wideProject.NormSongPos = 0.5;
+
+                var widePixels = RenderSquareAspectTrack(
+                    gds, wideProject, wideTrack, hardwareTessellation, out int w, out int h);
+                var wb = LitBounds(widePixels, w, h);
+                int wideW = wb.MaxX - wb.MinX + 1;
+                int wideH = wb.MaxY - wb.MinY + 1;
+                Assert.True(wideW > wideH * 2,
+                    $"hw={hardwareTessellation}: expected wide line, got {wideW}x{wideH}");
+                double wr = (wb.MaxY - wb.MinY) * 0.5;
+                double wcy = (wb.MinY + wb.MaxY) * 0.5;
+                for (int y = wb.MinY + 4; y <= wb.MaxY - 4; y++)
+                {
+                    var (firstX, lastX) = RowLitSpan(widePixels, w, y);
+                    double dy = y - wcy;
+                    double expectedInset = wr - Math.Sqrt(Math.Max(0, wr * wr - dy * dy));
+                    Assert.True(Math.Abs((firstX - wb.MinX) - expectedInset) <= 3.0,
+                        $"hw={hardwareTessellation}, y={y}: wide line left inset {firstX - wb.MinX} != circle {expectedInset:F1}");
+                    Assert.True(Math.Abs((wb.MaxX - lastX) - expectedInset) <= 3.0,
+                        $"hw={hardwareTessellation}, y={y}: wide line right inset {wb.MaxX - lastX} != circle {expectedInset:F1}");
+                }
+
+                NoteStyle.SetProject(shortProject);
+                shortProject.NormSongPos = 0.5;
+
+                var shortPixels = RenderSquareAspectTrack(
+                    gds, shortProject, shortTrack, hardwareTessellation, out w, out h);
+                var sb = LitBounds(shortPixels, w, h);
+                int shortW = sb.MaxX - sb.MinX + 1;
+                int shortH = sb.MaxY - sb.MinY + 1;
+                Assert.True(shortH > shortW * 1.5,
+                    $"hw={hardwareTessellation}: expected tall/short line, got {shortW}x{shortH}");
+                double sr = (sb.MaxX - sb.MinX) * 0.5;
+                double scx = (sb.MinX + sb.MaxX) * 0.5;
+                for (int x = sb.MinX + 4; x <= sb.MaxX - 4; x++)
+                {
+                    var (firstY, lastY) = ColLitSpan(shortPixels, w, h, x);
+                    double dx = x - scx;
+                    double expectedInset = sr - Math.Sqrt(Math.Max(0, sr * sr - dx * dx));
+                    Assert.True(Math.Abs((firstY - sb.MinY) - expectedInset) <= 3.0,
+                        $"hw={hardwareTessellation}, x={x}: short line top inset {firstY - sb.MinY} != circle {expectedInset:F1}");
+                    Assert.True(Math.Abs((sb.MaxY - lastY) - expectedInset) <= 3.0,
+                        $"hw={hardwareTessellation}, x={x}: short line bottom inset {sb.MaxY - lastY} != circle {expectedInset:F1}");
+                }
+            }
+            finally
+            {
+                NoteStyle_Line.SetHardwareTessellation(true);
+                NoteStyle.SetContent(null);
+                NoteStyle.SetProject(null);
+                NoteStyle.SetGraphicsDevice(null);
+                cm?.Dispose();
+                gds?.Release(disposing: true);
+                if (hwnd != IntPtr.Zero)
+                    DestroyWindow(hwnd);
+                TrackView.NumTracks = previousNumTracks;
+                Project.SetDrawHost(null);
+            }
+        }
     }
 }

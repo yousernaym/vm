@@ -41,6 +41,7 @@ namespace VisualMusic
         public Vector2 normPos;
         public Vector2 texCoords;
         public Vector2 texCoords2;
+        public float noteLength;
     }
 
     [Serializable()]
@@ -719,10 +720,12 @@ namespace VisualMusic
                     s_lineVerts[vertIndex + 1].pos = center + vertexOffset;
                     s_lineVerts[vertIndex].center = s_lineVerts[vertIndex + 1].center = center;
 
+                    float noteLength = nextNoteStart.X - noteStart.X;
                     float normStepFromNoteStart =
-                        (x - startDraw) / (nextNoteStart.X - noteStart.X);
+                        (x - startDraw) / noteLength;
                     s_lineVerts[vertIndex].normPos = new Vector2(normStepFromNoteStart, 0);
                     s_lineVerts[vertIndex + 1].normPos = new Vector2(normStepFromNoteStart, 1);
+                    s_lineVerts[vertIndex].noteLength = s_lineVerts[vertIndex + 1].noteLength = noteLength;
 
                     Texture2D texture = texMaterial.TexProps.Texture
                         ?? texMaterial.TexProps.TransitionTexture;
@@ -1277,7 +1280,8 @@ namespace VisualMusic
                 new VertexElement(24, VertexElementFormat.Vector3, VertexElementUsage.Position, 1),
                 new VertexElement(36, VertexElementFormat.Vector2, VertexElementUsage.Position, 2),
                 new VertexElement(44, VertexElementFormat.Vector2, VertexElementUsage.TextureCoordinate, 0),
-                new VertexElement(52, VertexElementFormat.Vector2, VertexElementUsage.TextureCoordinate, 1));
+                new VertexElement(52, VertexElementFormat.Vector2, VertexElementUsage.TextureCoordinate, 1),
+                new VertexElement(60, VertexElementFormat.Single, VertexElementUsage.TextureCoordinate, 2));
         }
     }
 

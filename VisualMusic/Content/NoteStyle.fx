@@ -168,47 +168,84 @@ float getInterpolant(ModEntry modEntry, float2 normPos, float2 normPosGradient, 
 	discardFade = false;
 	interpolantGradient = 0;
 	float2 transformedNormPos = normPos - modEntry.Origin;
-	float2 distToEdgeFromOrigin = modEntry.Origin;
+	float2 distToEdgeFromOrigin;
 	float2 distGradient = normPosGradient;
-	if (transformedNormPos.x < 0)
+	if (modEntry.Origin.x > 0 && (transformedNormPos.x < 0 || modEntry.Origin.x >= 1))
 	{
 		transformedNormPos.x /= modEntry.Origin.x;
 		distGradient.x /= modEntry.Origin.x;
+		distToEdgeFromOrigin.x = modEntry.Origin.x;
 	}
 	else
 	{
 		transformedNormPos.x /= 1 - modEntry.Origin.x;
 		distGradient.x /= 1 - modEntry.Origin.x;
-		distToEdgeFromOrigin = 1 - modEntry.Origin.x;
+		distToEdgeFromOrigin.x = 1 - modEntry.Origin.x;
 	}
-	if (transformedNormPos.y < 0)
+	if (modEntry.Origin.y > 0 && (transformedNormPos.y < 0 || modEntry.Origin.y >= 1))
 	{
-        transformedNormPos.y /= modEntry.Origin.y;
+		transformedNormPos.y /= modEntry.Origin.y;
 		distGradient.y /= modEntry.Origin.y;
+		distToEdgeFromOrigin.y = modEntry.Origin.y;
 	}
 	else
 	{
 		transformedNormPos.y /= 1 - modEntry.Origin.y;
 		distGradient.y /= 1 - modEntry.Origin.y;
-		distToEdgeFromOrigin = 1 - modEntry.Origin.y;
+		distToEdgeFromOrigin.y = 1 - modEntry.Origin.y;
 	}
 	float2 normDistFromOrigin = abs(transformedNormPos);
 	distToEdgeFromOrigin = abs(distToEdgeFromOrigin * noteSize);
 	
-	float2 distFromOrigin = normDistFromOrigin * distToEdgeFromOrigin;
-	if (modEntry.SquareAspect && distToEdgeFromOrigin.x > distToEdgeFromOrigin.y)
+	if (modEntry.SquareAspect)
 	{
-        if (distToEdgeFromOrigin.y == 0)
-            normDistFromOrigin.x = 0;
-		else
-        {
-            float ratio = distToEdgeFromOrigin.x / distToEdgeFromOrigin.y;
-            float normDistFromEdgeX = min((1 - normDistFromOrigin.x) * ratio, 1); //1:1 aspect by increasing x dist from edge to match y dist from edge
-            normDistFromOrigin.x = 1 - normDistFromEdgeX;
-            distGradient.x *= ratio;
-			//normDistFromOrigin.y = normDistFromOrigin.y / ratio; //1:1 aspect by reducing y dist from origin to match x dist from origin
-        }
-    }
+		if (distToEdgeFromOrigin.x > distToEdgeFromOrigin.y)
+		{
+			if (distToEdgeFromOrigin.y == 0)
+			{
+				normDistFromOrigin.x = 0;
+				distGradient.x = 0;
+			}
+			else
+			{
+				float ratio = distToEdgeFromOrigin.x / distToEdgeFromOrigin.y;
+				float normDistFromEdgeX = (1 - normDistFromOrigin.x) * ratio; //1:1 aspect by increasing x dist from edge to match y dist from edge
+				if (normDistFromEdgeX >= 1)
+				{
+					normDistFromOrigin.x = 0;
+					distGradient.x = 0;
+				}
+				else
+				{
+					normDistFromOrigin.x = 1 - normDistFromEdgeX;
+					distGradient.x *= ratio;
+				}
+			}
+		}
+		else if (distToEdgeFromOrigin.y > distToEdgeFromOrigin.x)
+		{
+			if (distToEdgeFromOrigin.x == 0)
+			{
+				normDistFromOrigin.y = 0;
+				distGradient.y = 0;
+			}
+			else
+			{
+				float ratio = distToEdgeFromOrigin.y / distToEdgeFromOrigin.x;
+				float normDistFromEdgeY = (1 - normDistFromOrigin.y) * ratio; //1:1 aspect by increasing y dist from edge to match x dist from edge
+				if (normDistFromEdgeY >= 1)
+				{
+					normDistFromOrigin.y = 0;
+					distGradient.y = 0;
+				}
+				else
+				{
+					normDistFromOrigin.y = 1 - normDistFromEdgeY;
+					distGradient.y *= ratio;
+				}
+			}
+		}
+	}
 	transformedNormPos = normDistFromOrigin * sign(transformedNormPos);
 	float interpolant = 0;
 	destNormalDir = float3(0, 0, 0);
@@ -277,9 +314,9 @@ float getInterpolant(ModEntry modEntry, float2 normPos, float2 normPosGradient, 
 	bool discardBeforeStart = modEntry.Invert && modEntry.DiscardAfterStop;
 	//bool discardBeforeStart = modEntry.DiscardAfterStop;
 	bool discardAfterStop = !modEntry.Invert && modEntry.DiscardAfterStop;
-	if (interpolant < modEntry.Start)
+	if (interpolant < modEntry.Start || (modEntry.Start > 0 && interpolant <= modEntry.Start))
 		return discardBeforeStart ? -1 : 0;
-	if (interpolant > modEntry.Stop)
+	if (interpolant > modEntry.Stop || (modEntry.Stop > modEntry.Start && interpolant >= modEntry.Stop))
 		return discardAfterStop ? -1 : 0;
 			
 	interpolant -= modEntry.Start;

@@ -38,7 +38,7 @@ VSOutput VS(VSInput IN)
 	else
 		OUT.color = Color;
 	OUT.normPos = IN.normPos;// *2 - 1;
-    OUT.worldSize.x = scaledRect.z;
+	OUT.worldSize = float2(scaledRect.z + 0.001f, IN.rect.w);
     return OUT;
 }
 
