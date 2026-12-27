@@ -91,6 +91,9 @@ namespace VisualMusic.Keyframes
             public bool Reverting;
             /// <summary>True once event handlers have been attached (guards repeated Loaded events).</summary>
             public bool Initialized;
+            /// <summary>Stored delegate so Unloaded can unsubscribe from static KeyframeService events.</summary>
+            public System.Action RefreshHandler;
+            public bool Subscribed;
         }
 
         static readonly ConditionalWeakTable<FrameworkElement, ElementState> _states = new();
@@ -116,14 +119,19 @@ namespace VisualMusic.Keyframes
         {
             var state = _states.GetOrCreateValue(fe);
 
+            if (!state.Subscribed)
+            {
+                state.RefreshHandler ??= () => Refresh(fe);
+                KeyframeService.RefreshRequested += state.RefreshHandler;
+                KeyframeService.KeyframesChanged += state.RefreshHandler;
+                state.Subscribed = true;
+            }
+
             // Guard: Loaded fires every time the element re-enters the visual tree (panel toggles).
             // Without this guard, handlers (and the edit-interception prompt) accumulate, causing the
             // "Create keyframe?" dialog to appear once per accumulated subscription.
             if (state.Initialized) { Refresh(fe); return; }
             state.Initialized = true;
-
-            KeyframeService.RefreshRequested += () => Refresh(fe);
-            KeyframeService.KeyframesChanged += () => Refresh(fe);
 
             AttachContextMenu(fe);
             AttachEditInterception(fe);
@@ -132,15 +140,19 @@ namespace VisualMusic.Keyframes
 
         static void Teardown(FrameworkElement fe)
         {
-            if (_states.TryGetValue(fe, out var state) && state.Adorner != null)
+            if (!_states.TryGetValue(fe, out var state)) return;
+            if (state.Subscribed && state.RefreshHandler != null)
+            {
+                KeyframeService.RefreshRequested -= state.RefreshHandler;
+                KeyframeService.KeyframesChanged -= state.RefreshHandler;
+                state.Subscribed = false;
+            }
+            if (state.Adorner != null)
             {
                 var layer = AdornerLayer.GetAdornerLayer(fe);
                 layer?.Remove(state.Adorner);
                 state.Adorner = null;
             }
-            // Note: event subscriptions via lambda can't be cleanly removed without stored delegates;
-            // the WeakReference pattern would be needed for a production build.  Since elements are
-            // typically long-lived (not re-created in a DataTemplate), this is acceptable for now.
         }
 
         // ---- Coloring ----

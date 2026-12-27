@@ -1,9 +1,19 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
+using System.Reflection;
+using System.Threading;
+using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Media;
+using System.Windows.Threading;
 using Midi;
+using VisualMusic.Controls;
+using VisualMusic.Controls.Tabs;
+using VisualMusic.Keyframes;
 using VisualMusic.ViewModels;
 using Xunit;
+using XnaColor = Microsoft.Xna.Framework.Color;
 
 namespace VisualMusic.Tests
 {
@@ -262,6 +272,434 @@ namespace VisualMusic.Tests
             }
             finally
             {
+                TrackView.NumTracks = previousNumTracks;
+            }
+        }
+
+        static void RunSta(Action body)
+        {
+            Exception caught = null;
+            var thread = new Thread(() =>
+            {
+                try { body(); }
+                catch (Exception ex) { caught = ex; }
+                finally { Dispatcher.CurrentDispatcher.InvokeShutdown(); }
+            });
+            thread.SetApartmentState(ApartmentState.STA);
+            thread.Start();
+            thread.Join();
+            if (caught != null)
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(caught).Throw();
+        }
+
+        static Window HostInHiddenWindow(FrameworkElement content)
+        {
+            var win = new Window
+            {
+                Content = content,
+                Width = 300,
+                Height = 800,
+                ShowInTaskbar = false,
+                ShowActivated = false,
+                WindowStyle = WindowStyle.None,
+                Left = -10000,
+                Top = -10000,
+            };
+            win.Show();
+            FlushDispatcher();
+            return win;
+        }
+
+        static void FlushDispatcher()
+        {
+            var frame = new DispatcherFrame();
+            Dispatcher.CurrentDispatcher.BeginInvoke(DispatcherPriority.Background,
+                new DispatcherOperationCallback(_ => { frame.Continue = false; return null; }), null);
+            Dispatcher.PushFrame(frame);
+        }
+
+        static IEnumerable<T> FindLogicalChildren<T>(DependencyObject parent) where T : DependencyObject
+        {
+            foreach (var child in LogicalTreeHelper.GetChildren(parent))
+            {
+                if (child is DependencyObject dep)
+                {
+                    if (dep is T match) yield return match;
+                    foreach (var sub in FindLogicalChildren<T>(dep))
+                        yield return sub;
+                }
+            }
+        }
+
+        static void ClickCheckBox(CheckBox cb)
+        {
+            var onClick = typeof(CheckBox).GetMethod("OnClick", BindingFlags.Instance | BindingFlags.NonPublic);
+            onClick.Invoke(cb, null);
+            FlushDispatcher();
+        }
+
+        static Project ProjectWithTracks(int count)
+        {
+            var song = EmptySong(count);
+            var project = new Project
+            {
+                Notes = song,
+                TrackViews = new List<TrackView>(),
+            };
+            for (int i = 0; i < count; i++)
+            {
+                var tv = new TrackView(i, count, song);
+                if (i > 0) tv.TrackProps.GlobalProps = project.TrackViews[0].TrackProps;
+                project.TrackViews.Add(tv);
+            }
+            return project;
+        }
+
+        static (TrackPropsViewModel Vm, Action<int[]> Select) CreateWiredVm(Project project)
+        {
+            var selected = new List<int>();
+            var vm = new TrackPropsViewModel();
+            vm.ApplyToSelected = fn =>
+            {
+                foreach (var i in selected)
+                    fn(project.TrackViews[i].TrackProps);
+            };
+            vm.ApplyAndRebuild = fn =>
+            {
+                foreach (var i in selected)
+                    fn(project.TrackViews[i].TrackProps);
+            };
+            vm.SelectModEntry = idx =>
+            {
+                foreach (var i in selected)
+                {
+                    var ns = project.TrackViews[i].TrackProps.ActiveNoteStyle;
+                    if (ns != null) ns.SelectedModEntryIndex = idx;
+                }
+                vm.SelectedTrackCount = selected.Count;
+                vm.MergedProps = project.MergeTrackProps(selected);
+            };
+            void Select(int[] indices)
+            {
+                selected = indices.ToList();
+                vm.SelectedTrackCount = selected.Count;
+                vm.MergedProps = project.MergeTrackProps(selected);
+                FlushDispatcher();
+            }
+            return (vm, Select);
+        }
+
+        [Fact]
+        public void ModEntryCombo_selects_entry_when_switching_between_tracks_with_mod_entries()
+        {
+            var previousNumTracks = TrackView.NumTracks;
+            Project.SetDrawHost(new FakeSongDrawHost());
+            try
+            {
+                RunSta(() =>
+                {
+                    var project = ProjectWithTracks(4);
+                    var t1Style = project.TrackViews[1].TrackProps.StyleProps;
+                    var t2Style = project.TrackViews[2].TrackProps.StyleProps;
+                    var t3Style = project.TrackViews[3].TrackProps.StyleProps;
+                    t1Style.Type = NoteStyleType.Line;
+                    t2Style.Type = NoteStyleType.Line;
+                    t3Style.Type = NoteStyleType.Line;
+                    t1Style.GetLineStyle().AddModEntry(true);
+                    t1Style.GetBarStyle().AddModEntry(true);
+                    t2Style.GetLineStyle().AddModEntry(true);
+
+                    var (vm, select) = CreateWiredVm(project);
+                    var tab = new StyleTab { DataContext = vm };
+                    var win = HostInHiddenWindow(tab);
+                    try
+                    {
+                        var combo = (ComboBox)tab.FindName("modEntryCombo");
+
+                        // Single select Track 1
+                        select(new[] { 1 });
+                        Assert.Equal(0, combo.SelectedIndex);
+                        Assert.Same(t1Style.GetLineStyle().SelectedModEntry, combo.SelectedItem);
+                        Assert.Same(t1Style.GetLineStyle().SelectedModEntry, combo.SelectionBoxItem);
+
+                        // Switch to Track 2 (also has a mod entry at index 0)
+                        select(new[] { 2 });
+                        Assert.Equal(0, combo.SelectedIndex);
+                        Assert.Same(t2Style.GetLineStyle().SelectedModEntry, combo.SelectedItem);
+                        Assert.Same(t2Style.GetLineStyle().SelectedModEntry, combo.SelectionBoxItem);
+
+                        // Switch back to Track 1
+                        select(new[] { 1 });
+                        Assert.Equal(0, combo.SelectedIndex);
+                        Assert.Same(t1Style.GetLineStyle().SelectedModEntry, combo.SelectedItem);
+                        Assert.Same(t1Style.GetLineStyle().SelectedModEntry, combo.SelectionBoxItem);
+
+                        // Switch to multi-select (1, 2) from Track 1
+                        select(new[] { 1, 2 });
+                        Assert.Equal(0, combo.SelectedIndex);
+                        Assert.NotNull(combo.SelectedItem);
+                        Assert.Same(combo.Items[0], combo.SelectedItem);
+                        Assert.Same(combo.Items[0], combo.SelectionBoxItem);
+
+                        // Switch from multi-select back to Track 2
+                        select(new[] { 2 });
+                        Assert.Equal(0, combo.SelectedIndex);
+                        Assert.Same(t2Style.GetLineStyle().SelectedModEntry, combo.SelectedItem);
+
+                        // Switch through Track 3 (0 mod entries) and back to Track 1
+                        select(new[] { 3 });
+                        Assert.Equal(-1, combo.SelectedIndex);
+                        Assert.Null(combo.SelectedItem);
+                        select(new[] { 1 });
+                        Assert.Equal(0, combo.SelectedIndex);
+                        Assert.Same(t1Style.GetLineStyle().SelectedModEntry, combo.SelectedItem);
+
+                        // Switch Note style from Line to Bar when both have a mod entry at index 0
+                        vm.StyleTypeIndex = (int)NoteStyleType.Bar;
+                        FlushDispatcher();
+                        Assert.Equal(0, combo.SelectedIndex);
+                        Assert.Same(t1Style.GetBarStyle().SelectedModEntry, combo.SelectedItem);
+                        vm.StyleTypeIndex = (int)NoteStyleType.Line;
+                        FlushDispatcher();
+                        Assert.Equal(0, combo.SelectedIndex);
+                        Assert.Same(t1Style.GetLineStyle().SelectedModEntry, combo.SelectedItem);
+
+                        // Add a second mod entry to both tracks, set mixed selection, then pick via dropdown
+                        t1Style.GetLineStyle().AddModEntry(true);
+                        t1Style.GetLineStyle().SelectedModEntryIndex = 0;
+                        t2Style.GetLineStyle().AddModEntry(true);
+                        t2Style.GetLineStyle().SelectedModEntryIndex = 1;
+                        select(new[] { 1, 2 });
+                        Assert.Equal(-1, combo.SelectedIndex);
+                        Assert.Null(combo.SelectedItem);
+
+                        combo.IsDropDownOpen = true;
+                        ((ComboBoxItem)combo.ItemContainerGenerator.ContainerFromIndex(1)).IsSelected = true;
+                        combo.IsDropDownOpen = false;
+                        FlushDispatcher();
+                        Assert.Equal(1, combo.SelectedIndex);
+                        Assert.Same(combo.Items[1], combo.SelectedItem);
+                        Assert.Same(combo.Items[1], combo.SelectionBoxItem);
+                        Assert.Equal(1, t1Style.GetLineStyle().SelectedModEntryIndex);
+                        Assert.Equal(1, t2Style.GetLineStyle().SelectedModEntryIndex);
+
+                        // Switch from entry 1 to entry 0 while multi-selected
+                        combo.IsDropDownOpen = true;
+                        ((ComboBoxItem)combo.ItemContainerGenerator.ContainerFromIndex(0)).IsSelected = true;
+                        combo.IsDropDownOpen = false;
+                        FlushDispatcher();
+                        Assert.Equal(0, combo.SelectedIndex);
+                        Assert.Same(combo.Items[0], combo.SelectedItem);
+                        Assert.Same(combo.Items[0], combo.SelectionBoxItem);
+                        Assert.Equal(0, t1Style.GetLineStyle().SelectedModEntryIndex);
+                        Assert.Equal(0, t2Style.GetLineStyle().SelectedModEntryIndex);
+
+                        // Delete entry 0 on Track 1 (remaining entry becomes index 0)
+                        select(new[] { 1 });
+                        t1Style.GetLineStyle().DeleteModEntry();
+                        select(new[] { 1 });
+                        Assert.Equal(0, combo.SelectedIndex);
+                        Assert.Same(t1Style.GetLineStyle().SelectedModEntry, combo.SelectedItem);
+                    }
+                    finally
+                    {
+                        win.Close();
+                        FlushDispatcher();
+                    }
+                });
+            }
+            finally
+            {
+                Project.SetDrawHost(null);
+                TrackView.NumTracks = previousNumTracks;
+            }
+        }
+
+        [Fact]
+        public void Multi_select_modulation_checkboxes_and_controls_update_ui_and_live_tracks()
+        {
+            var previousNumTracks = TrackView.NumTracks;
+            Project.SetDrawHost(new FakeSongDrawHost());
+            try
+            {
+                RunSta(() =>
+                {
+                    var project = ProjectWithTracks(3);
+                    var t1Line = project.TrackViews[1].TrackProps.StyleProps.GetLineStyle();
+                    var t2Line = project.TrackViews[2].TrackProps.StyleProps.GetLineStyle();
+                    project.TrackViews[1].TrackProps.StyleProps.Type = NoteStyleType.Line;
+                    project.TrackViews[2].TrackProps.StyleProps.Type = NoteStyleType.Line;
+                    t1Line.AddModEntry(true);
+                    t2Line.AddModEntry(true);
+
+                    // Make ColorDestEnable mixed across the two tracks
+                    t1Line.SelectedModEntry.ColorDestEnable = true;
+                    t2Line.SelectedModEntry.ColorDestEnable = false;
+
+                    var (vm, select) = CreateWiredVm(project);
+                    var tab = new StyleTab { DataContext = vm };
+                    var win = HostInHiddenWindow(tab);
+                    try
+                    {
+                        select(new[] { 1, 2 });
+                        var checkboxes = FindLogicalChildren<CheckBox>(tab)
+                            .ToDictionary(c => Keyframing.GetPropertyId(c));
+
+                        // ModSquareAspect: initially false on both → click toggles true → click toggles false
+                        var sqCb = checkboxes["ModSquareAspect"];
+                        Assert.False(sqCb.IsChecked);
+                        ClickCheckBox(sqCb);
+                        Assert.True(sqCb.IsChecked);
+                        Assert.True(vm.ModSquareAspect);
+                        Assert.True(t1Line.SelectedModEntry.SquareAspect);
+                        Assert.True(t2Line.SelectedModEntry.SquareAspect);
+                        ClickCheckBox(sqCb);
+                        Assert.False(sqCb.IsChecked);
+                        Assert.False(vm.ModSquareAspect);
+                        Assert.False(t1Line.SelectedModEntry.SquareAspect);
+                        Assert.False(t2Line.SelectedModEntry.SquareAspect);
+
+                        // ModXOriginEnable: initially true on both → updates dependent ModXOriginEnabled & ModCombineEnabled
+                        var xCb = checkboxes["ModXOriginEnable"];
+                        Assert.True(xCb.IsChecked);
+                        Assert.True(vm.ModXOriginEnabled);
+                        Assert.True(vm.ModCombineEnabled);
+                        ClickCheckBox(xCb);
+                        Assert.False(xCb.IsChecked);
+                        Assert.False(vm.ModXOriginEnabled);
+                        Assert.False(vm.ModCombineEnabled);
+                        Assert.False(t1Line.SelectedModEntry.XOriginEnable);
+                        Assert.False(t2Line.SelectedModEntry.XOriginEnable);
+                        ClickCheckBox(xCb);
+                        Assert.True(xCb.IsChecked);
+                        Assert.True(vm.ModXOriginEnabled);
+                        Assert.True(vm.ModCombineEnabled);
+                        Assert.True(t1Line.SelectedModEntry.XOriginEnable);
+                        Assert.True(t2Line.SelectedModEntry.XOriginEnable);
+
+                        // ModYOriginEnable: initially true on both → click toggles false → click toggles true
+                        var yCb = checkboxes["ModYOriginEnable"];
+                        Assert.True(yCb.IsChecked);
+                        ClickCheckBox(yCb);
+                        Assert.False(yCb.IsChecked);
+                        Assert.False(vm.ModYOriginEnabled);
+                        Assert.False(vm.ModCombineEnabled);
+                        ClickCheckBox(yCb);
+                        Assert.True(yCb.IsChecked);
+                        Assert.True(vm.ModYOriginEnabled);
+                        Assert.True(vm.ModCombineEnabled);
+
+                        // ModColorDestEnable: initially mixed (null) → 1st click sets false, 2nd sets true
+                        var colorCb = checkboxes["ModColorDestEnable"];
+                        Assert.Null(colorCb.IsChecked);
+                        ClickCheckBox(colorCb);
+                        Assert.False(colorCb.IsChecked);
+                        Assert.False(t1Line.SelectedModEntry.ColorDestEnable);
+                        Assert.False(t2Line.SelectedModEntry.ColorDestEnable);
+                        ClickCheckBox(colorCb);
+                        Assert.True(colorCb.IsChecked);
+                        Assert.True(t1Line.SelectedModEntry.ColorDestEnable);
+                        Assert.True(t2Line.SelectedModEntry.ColorDestEnable);
+
+                        // Remaining modulation checkboxes: ModAngleDestEnable, ModDiscardAfterStop, ModInvert
+                        var angleCb = checkboxes["ModAngleDestEnable"];
+                        ClickCheckBox(angleCb);
+                        Assert.True(angleCb.IsChecked);
+                        Assert.True(t1Line.SelectedModEntry.AngleDestEnable);
+                        Assert.True(t2Line.SelectedModEntry.AngleDestEnable);
+
+                        var discardCb = checkboxes["ModDiscardAfterStop"];
+                        Assert.True(discardCb.IsChecked);
+                        ClickCheckBox(discardCb);
+                        Assert.False(discardCb.IsChecked);
+                        Assert.False(t1Line.SelectedModEntry.DiscardAfterStop);
+                        Assert.False(t2Line.SelectedModEntry.DiscardAfterStop);
+
+                        var invertCb = checkboxes["ModInvert"];
+                        Assert.False(invertCb.IsChecked);
+                        ClickCheckBox(invertCb);
+                        Assert.True(invertCb.IsChecked);
+                        Assert.True(t1Line.SelectedModEntry.Invert);
+                        Assert.True(t2Line.SelectedModEntry.Invert);
+
+                        // Non-modulation checkbox (Continuous), combo (ModCombineIndex), slider (ModXOrigin), color (ModColorDest)
+                        var contCb = checkboxes["Continuous"];
+                        Assert.True(contCb.IsChecked);
+                        ClickCheckBox(contCb);
+                        Assert.False(contCb.IsChecked);
+                        Assert.False(t1Line.Continuous);
+                        Assert.False(t2Line.Continuous);
+
+                        var combineCombo = FindLogicalChildren<ComboBox>(tab)
+                            .First(c => Keyframing.GetPropertyId(c) == "ModCombineIndex");
+                        combineCombo.SelectedIndex = 2;
+                        FlushDispatcher();
+                        Assert.Equal(2, combineCombo.SelectedIndex);
+                        Assert.Equal(2, t1Line.SelectedModEntry.CombineXY);
+                        Assert.Equal(2, t2Line.SelectedModEntry.CombineXY);
+
+                        var modXSlider = FindLogicalChildren<TbSliderWpf>(tab)
+                            .First(s => Keyframing.GetPropertyId(s) == "ModXOrigin");
+                        modXSlider.Value = 0.25;
+                        FlushDispatcher();
+                        Assert.Equal(0.25, modXSlider.Value);
+                        Assert.Equal(0.25f, t1Line.SelectedModEntry.XOrigin);
+                        Assert.Equal(0.25f, t2Line.SelectedModEntry.XOrigin);
+
+                        var modColorBtn = FindLogicalChildren<HueSatButtonWpf>(tab)
+                            .First(b => Keyframing.GetPropertyId(b) == "ModColorDest");
+                        modColorBtn.SelectedXnaColor = XnaColor.Red;
+                        FlushDispatcher();
+                        Assert.Equal(XnaColor.Red, modColorBtn.SelectedXnaColor);
+                        Assert.Equal(XnaColor.Red, t1Line.SelectedModEntry.ColorDest);
+                        Assert.Equal(XnaColor.Red, t2Line.SelectedModEntry.ColorDest);
+                    }
+                    finally
+                    {
+                        win.Close();
+                        FlushDispatcher();
+                    }
+                });
+            }
+            finally
+            {
+                Project.SetDrawHost(null);
+                TrackView.NumTracks = previousNumTracks;
+            }
+        }
+
+        [Fact]
+        public void Multi_select_three_tracks_with_mismatched_mod_entry_counts_does_not_throw()
+        {
+            var previousNumTracks = TrackView.NumTracks;
+            Project.SetDrawHost(new FakeSongDrawHost());
+            try
+            {
+                var project = ProjectWithTracks(4);
+                for (int i = 1; i <= 3; i++)
+                    project.TrackViews[i].TrackProps.StyleProps.Type = NoteStyleType.Bar;
+
+                project.TrackViews[1].TrackProps.StyleProps.GetBarStyle().AddModEntry(true);
+                project.TrackViews[2].TrackProps.StyleProps.GetBarStyle().AddModEntry(true);
+                project.TrackViews[2].TrackProps.StyleProps.GetBarStyle().AddModEntry(false); // 2 entries, SelectedModEntryIndex = 0
+                project.TrackViews[3].TrackProps.StyleProps.GetBarStyle().AddModEntry(true);
+
+                var merged = project.MergeTrackProps(new[] { 1, 2, 3 });
+                var vm = new TrackPropsViewModel
+                {
+                    SelectedTrackCount = 3,
+                    MergedProps = merged,
+                };
+
+                Assert.True(vm.ModulationVisible);
+                Assert.False(vm.ModEntryComboEnabled);
+                Assert.Null(vm.ModEntries);
+                Assert.Equal(-1, vm.ModEntryIndex);
+                Assert.False(vm.ModEntryDetailsVisible);
+            }
+            finally
+            {
+                Project.SetDrawHost(null);
                 TrackView.NumTracks = previousNumTracks;
             }
         }

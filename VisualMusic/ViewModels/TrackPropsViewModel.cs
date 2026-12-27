@@ -40,11 +40,20 @@ namespace VisualMusic.ViewModels
             // ComboBox two-way write-back during undo/redo must not clobber restored props.
             if (Keyframes.KeyframeService.SuppressingUndoSnapshots) return;
             ApplyToSelected?.Invoke(fn);
+            // With several tracks selected, _mergedProps is a detached clone that ApplyToSelected
+            // doesn't touch. Mirror the edit onto it so OnPropertyChanged re-reads (and dependent
+            // getters like ModXOriginEnabled / TextureThumbnailScaling) see the newly written value
+            // instead of reverting controls back to their pre-edit state. (With one track selected,
+            // _mergedProps IS the live, already-updated TrackProps.)
+            if (SelectedTrackCount > 1 && _mergedProps != null)
+                fn(_mergedProps);
         }
         void Rebuild(Action<TrackProps> fn)
         {
             if (Keyframes.KeyframeService.SuppressingUndoSnapshots) return;
             ApplyAndRebuild?.Invoke(fn);
+            if (SelectedTrackCount > 1 && _mergedProps != null)
+                fn(_mergedProps);
         }
         void ApplyMaterial(Action<TrackProps> fn)
         {
@@ -72,30 +81,8 @@ namespace VisualMusic.ViewModels
 
             // Modulation
             OnPropertyChanged(nameof(ModulationVisible));
-            OnPropertyChanged(nameof(ModEntries));
-            OnPropertyChanged(nameof(ModEntryComboEnabled));
-            OnPropertyChanged(nameof(ModEntryIndex));
-            OnPropertyChanged(nameof(ModEntryDetailsVisible));
-            OnPropertyChanged(nameof(ModXOrigin));
-            OnPropertyChanged(nameof(ModYOrigin));
-            OnPropertyChanged(nameof(ModXOriginEnable));
-            OnPropertyChanged(nameof(ModYOriginEnable));
-            OnPropertyChanged(nameof(ModXOriginEnabled));
-            OnPropertyChanged(nameof(ModYOriginEnabled));
-            OnPropertyChanged(nameof(ModCombineEnabled));
-            OnPropertyChanged(nameof(ModCombineIndex));
-            OnPropertyChanged(nameof(ModSquareAspect));
-            OnPropertyChanged(nameof(ModColorDestEnable));
-            OnPropertyChanged(nameof(ModColorDest));
-            OnPropertyChanged(nameof(ModAngleDestEnable));
-            OnPropertyChanged(nameof(ModAngleDest));
-            OnPropertyChanged(nameof(ModStart));
-            OnPropertyChanged(nameof(ModStop));
-            OnPropertyChanged(nameof(ModFadeIn));
-            OnPropertyChanged(nameof(ModFadeOut));
-            OnPropertyChanged(nameof(ModPower));
-            OnPropertyChanged(nameof(ModDiscardAfterStop));
-            OnPropertyChanged(nameof(ModInvert));
+            RefreshModEntries();
+            RefreshModValues();
 
             // Material
             OnPropertyChanged(nameof(Transp));
@@ -180,26 +167,7 @@ namespace VisualMusic.ViewModels
             // Modulation values (raised every frame while track keyframes exist so live
             // playback drives the sliders and checkboxes in the Mod section).
             // Structural properties (ModEntries, ModEntryIndex) are intentionally excluded.
-            OnPropertyChanged(nameof(ModXOrigin));
-            OnPropertyChanged(nameof(ModYOrigin));
-            OnPropertyChanged(nameof(ModXOriginEnable));
-            OnPropertyChanged(nameof(ModYOriginEnable));
-            OnPropertyChanged(nameof(ModXOriginEnabled));
-            OnPropertyChanged(nameof(ModYOriginEnabled));
-            OnPropertyChanged(nameof(ModCombineEnabled));
-            OnPropertyChanged(nameof(ModCombineIndex));
-            OnPropertyChanged(nameof(ModSquareAspect));
-            OnPropertyChanged(nameof(ModColorDestEnable));
-            OnPropertyChanged(nameof(ModColorDest));
-            OnPropertyChanged(nameof(ModAngleDestEnable));
-            OnPropertyChanged(nameof(ModAngleDest));
-            OnPropertyChanged(nameof(ModStart));
-            OnPropertyChanged(nameof(ModStop));
-            OnPropertyChanged(nameof(ModFadeIn));
-            OnPropertyChanged(nameof(ModFadeOut));
-            OnPropertyChanged(nameof(ModPower));
-            OnPropertyChanged(nameof(ModDiscardAfterStop));
-            OnPropertyChanged(nameof(ModInvert));
+            RefreshModValues();
 
             // Material
             OnPropertyChanged(nameof(Transp));
@@ -268,8 +236,15 @@ namespace VisualMusic.ViewModels
                         ? null : SP.GetStyle(SP.Type);
         NoteStyleMod ME => AS?.SelectedModEntry;
 
-        void ApplyMod(Action<NoteStyleMod> fn) =>
-            Apply(tp => { var m = tp.ActiveNoteStyle?.SelectedModEntry; if (m != null) fn(m); });
+        void ApplyMod(Action<NoteStyleMod> fn)
+        {
+            if (Keyframes.KeyframeService.SuppressingUndoSnapshots) return;
+            ApplyToSelected?.Invoke(tp => { var m = tp.ActiveNoteStyle?.SelectedModEntry; if (m != null) fn(m); });
+            // Mirror onto the detached merged clone via ME (which uses AS rather than
+            // ActiveNoteStyle, avoiding the Default→GlobalProps chain where GlobalProps is null).
+            if (SelectedTrackCount > 1 && ME != null)
+                fn(ME);
+        }
 
         /// <summary>0=Default, 1=Bar, 2=Line; -1 if null/mixed.</summary>
         public int StyleTypeIndex
@@ -280,19 +255,11 @@ namespace VisualMusic.ViewModels
                 if (SP == null) return;
                 var t = value < 0 ? (NoteStyleType?)null : (NoteStyleType)value;
                 Rebuild(tp => tp.StyleProps.Type = t);
-                // With several tracks selected _mergedProps is a detached clone that Rebuild
-                // doesn't touch; sync Type so LineStyleVisible / ModulationVisible (and the
-                // ComboBox re-read) see the newly chosen style. (With one track selected
-                // _mergedProps IS the live, already-updated TrackProps.)
-                if (SelectedTrackCount > 1 && _mergedProps != null)
-                    _mergedProps.StyleProps.Type = t;
                 OnPropertyChanged();
                 OnPropertyChanged(nameof(LineStyleVisible));
                 OnPropertyChanged(nameof(ModulationVisible));
-                OnPropertyChanged(nameof(ModEntries));
-                OnPropertyChanged(nameof(ModEntryComboEnabled));
-                OnPropertyChanged(nameof(ModEntryIndex));
-                OnPropertyChanged(nameof(ModEntryDetailsVisible));
+                RefreshModEntries();
+                RefreshModValues();
             }
         }
 
@@ -413,15 +380,65 @@ namespace VisualMusic.ViewModels
 
         public bool ModEntryDetailsVisible => ME != null;
 
+        bool _clearingModSelection;
+
+        void RefreshModEntries()
+        {
+            // Clear the ComboBox selection before swapping ItemsSource, then re-apply the target
+            // index afterwards. If SelectedIndex stays >= 0 across an ItemsSource swap whose new
+            // list does not contain the previous SelectedItem object (e.g. switching between two
+            // tracks that both have a modulation entry at index 0), WPF's Selector clears
+            // SelectedItem while the TwoWay SelectedIndex binding rejects -1 and re-writes the old
+            // index during SelectionChange.IsActive, leaving SelectedIndex >= 0 with SelectedItem
+            // null (a blank ComboBox).
+            _clearingModSelection = true;
+            try
+            {
+                OnPropertyChanged(nameof(ModEntryIndex));
+                OnPropertyChanged(nameof(ModEntries));
+            }
+            finally
+            {
+                _clearingModSelection = false;
+            }
+            OnPropertyChanged(nameof(ModEntryComboEnabled));
+            OnPropertyChanged(nameof(ModEntryIndex));
+            OnPropertyChanged(nameof(ModEntryDetailsVisible));
+        }
+
+        void RefreshModValues()
+        {
+            OnPropertyChanged(nameof(ModXOrigin));
+            OnPropertyChanged(nameof(ModYOrigin));
+            OnPropertyChanged(nameof(ModXOriginEnable));
+            OnPropertyChanged(nameof(ModYOriginEnable));
+            OnPropertyChanged(nameof(ModXOriginEnabled));
+            OnPropertyChanged(nameof(ModYOriginEnabled));
+            OnPropertyChanged(nameof(ModCombineEnabled));
+            OnPropertyChanged(nameof(ModCombineIndex));
+            OnPropertyChanged(nameof(ModSquareAspect));
+            OnPropertyChanged(nameof(ModColorDestEnable));
+            OnPropertyChanged(nameof(ModColorDest));
+            OnPropertyChanged(nameof(ModAngleDestEnable));
+            OnPropertyChanged(nameof(ModAngleDest));
+            OnPropertyChanged(nameof(ModStart));
+            OnPropertyChanged(nameof(ModStop));
+            OnPropertyChanged(nameof(ModFadeIn));
+            OnPropertyChanged(nameof(ModFadeOut));
+            OnPropertyChanged(nameof(ModPower));
+            OnPropertyChanged(nameof(ModDiscardAfterStop));
+            OnPropertyChanged(nameof(ModInvert));
+        }
+
         public int ModEntryIndex
         {
-            get => AS?.SelectedModEntryIndex ?? -1;
+            get => _clearingModSelection ? -1 : (AS?.SelectedModEntryIndex ?? -1);
             set
             {
                 // The ComboBox writes -1 back while ItemsSource is being swapped on track switch;
                 // ignore it (and no-op reselects) so each track's stored SelectedModEntryIndex —
                 // its "last selected modulation" — survives and is re-displayed by RefreshAll.
-                if (value < 0 || value == (AS?.SelectedModEntryIndex ?? -1)) return;
+                if (_clearingModSelection || value < 0 || value == (AS?.SelectedModEntryIndex ?? -1)) return;
                 SelectModEntry?.Invoke(value);
             }
         }
@@ -1030,11 +1047,10 @@ namespace VisualMusic.ViewModels
                     name == null && tp.TrackView?.TrackNumber == 0
                         ? AudioProps.TriggerAlgorithms[0].Type.Name
                         : name);
-                // With several tracks selected _mergedProps is a detached clone that Apply doesn't
-                // touch; sync it so the OnPropertyChanged re-read doesn't revert the ComboBox to the
-                // pre-edit value. (With one track selected _mergedProps IS the live, already-updated
-                // TrackProps — leave it alone so the global track's coerced value shows.)
-                if (SelectedTrackCount > 1 && _mergedProps != null)
+                // When Global is part of a multi-selection, _mergedProps carries track 0's TrackView
+                // so Apply's lambda coerced null to track 0's concrete default; show the chosen name
+                // ("Default" when null) instead.
+                if (!Keyframes.KeyframeService.SuppressingUndoSnapshots && SelectedTrackCount > 1 && _mergedProps != null)
                     _mergedProps.AudioProps.TriggerAlgorithmName = name;
                 OnPropertyChanged();
             }
@@ -1121,7 +1137,7 @@ namespace VisualMusic.ViewModels
                     layout == null && tp.TrackView?.TrackNumber == 0
                         ? AudioProps.DefaultPitchSplitLayout
                         : layout);
-                if (SelectedTrackCount > 1 && _mergedProps != null)
+                if (!Keyframes.KeyframeService.SuppressingUndoSnapshots && SelectedTrackCount > 1 && _mergedProps != null)
                     _mergedProps.AudioProps.PitchSplitLayout = layout;
                 OnPropertyChanged();
             }

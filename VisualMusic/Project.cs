@@ -1589,14 +1589,22 @@ namespace VisualMusic
                             NoteStyle secondStyle = ((StyleProps)second).SelectedStyle;
                             if (firstStyle != null && secondStyle != null)
                             {
-                                MergeObjects(firstStyle, secondStyle);
-                                if (firstStyle.ModEntries != null && secondStyle.ModEntries != null && firstStyle.ModEntries.Count != secondStyle.ModEntries.Count)
+                                if (firstStyle.ModEntries == null || secondStyle.ModEntries == null || firstStyle.ModEntries.Count != secondStyle.ModEntries.Count)
+                                {
                                     firstStyle.ModEntries = null;
+                                    firstStyle.SelectedModEntryIndex = null;
+                                }
+                                MergeObjects(firstStyle, secondStyle);
                             }
                         }
                     }
                     else if (propertyInfo.Name == "SelectedModEntryIndex" && subMerge != null && (int)subMerge != -1)
-                        ((NoteStyle)first).SelectedModEntry = (NoteStyleMod)MergeObjects(((NoteStyle)first).SelectedModEntry, ((NoteStyle)second).SelectedModEntry);
+                    {
+                        var firstStyle = (NoteStyle)first;
+                        var secondStyle = (NoteStyle)second;
+                        if (firstStyle.ModEntries != null && secondStyle.ModEntries != null)
+                            firstStyle.SelectedModEntry = (NoteStyleMod)MergeObjects(firstStyle.SelectedModEntry, secondStyle.SelectedModEntry);
+                    }
                 }
             }
 
