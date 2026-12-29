@@ -2799,5 +2799,337 @@ namespace VisualMusic.Tests
                 Project.SetDrawHost(null);
             }
         }
+
+        static Project BuildZigzagSharpTurnProject()
+        {
+            // N-shaped melody with a unique highest peak (pitch 63) and unique lowest valley
+            // (pitch 58) followed by a flat tail — mirrors t.vmp while keeping both extrema
+            // isolated at b.MinY / b.MaxY even at extreme ViewWidthQn.
+            var song = new Song
+            {
+                TicksPerBeat = 480,
+                TempoEvents = new List<TempoEvent> { new TempoEvent(0, 120.0) },
+                Tracks = new List<Track>
+                {
+                    new Track { Length = 6720 },
+                    new Track
+                    {
+                        Length = 6720,
+                        Notes = new List<Note>
+                        {
+                            new Note { start = 960,  stop = 1920, channel = 0, pitch = 59, velocity = 100 },
+                            new Note { start = 1920, stop = 2880, channel = 0, pitch = 63, velocity = 100 },
+                            new Note { start = 2880, stop = 3840, channel = 0, pitch = 58, velocity = 100 },
+                            new Note { start = 3840, stop = 4800, channel = 0, pitch = 62, velocity = 100 },
+                            new Note { start = 4800, stop = 5760, channel = 0, pitch = 62, velocity = 100 },
+                        },
+                    },
+                },
+                SongLengthT = 6720,
+            };
+            var project = new Project { Notes = song };
+            project.Props.MinPitch = 58;
+            project.Props.MaxPitch = 63;
+            return project;
+        }
+
+        [Fact]
+        [Trait("Category", "Integration")]
+        public void Hardware_round_join_modulates_distance_from_centerline_at_sharp_turns()
+        {
+            string contentRoot = EnsureContentRoot();
+            Project.SetDrawHost(new FakeSongDrawHost());
+            var previousNumTracks = TrackView.NumTracks;
+            IntPtr hwnd = IntPtr.Zero;
+            GraphicsDeviceService gds = null;
+            ContentManager cm = null;
+            try
+            {
+                var project = BuildZigzagSharpTurnProject();
+                project.CreateTrackViews(2, eraseCurrent: true);
+                var track = project.TrackViews[1];
+                track.TrackProps.StyleProps.Type = NoteStyleType.Line;
+                var lineStyle = track.TrackProps.StyleProps.GetLineStyle();
+                lineStyle.LineWidth = 50;
+                lineStyle.HlSize = 0;
+                lineStyle.AddModEntry(selectItem: true, "EdgeGreen");
+                var mod = lineStyle.SelectedModEntry;
+                mod.XOrigin = 0.5f;
+                mod.YOrigin = 0.5f;
+                mod.XOriginEnable = false;
+                mod.YOriginEnable = true;
+                mod.CombineXY = 1;
+                mod.SquareAspect = false;
+                mod.ColorDestEnable = true;
+                // White base modulated toward pure green (0,255,0) with FadeIn=1, FadeOut=0:
+                // R channel directly reads back 255 * (1 - normDistFromCenter).
+                mod.ColorDest = new Microsoft.Xna.Framework.Color(0, 255, 0, 255);
+                mod.Start = 0;
+                mod.Stop = 1;
+                mod.FadeIn = 1;
+                mod.FadeOut = 0;
+                mod.Power = 1;
+                mod.DiscardAfterStop = true;
+                ApplyFlatWhiteMaterialAndLight(project, track);
+
+                hwnd = CreateHostWindow();
+                gds = GraphicsDeviceService.AddRef(hwnd, 64, 64);
+                var svc = new ServiceContainer();
+                svc.AddService<IGraphicsDeviceService>(gds);
+                cm = new ContentManager(svc, contentRoot);
+
+                NoteStyle.SetGraphicsDevice(gds.GraphicsDevice);
+                NoteStyle.SInitAllStyles();
+                NoteStyle.SetContent(cm);
+                NoteStyle.SetProject(project);
+                project.NormSongPos = 2880.0 / 6720.0;
+
+                var bakedGeo = Assert.IsType<LineGeo>(track.Geo);
+                Assert.Equal(2, bakedGeo.hardwareRoundJoinCount);
+
+                static (int MinX, int MaxX) RowSpanInWindow(Microsoft.Xna.Framework.Color[] pixels,
+                    int w, int row, int xStart, int xEnd, byte gThreshold = 40)
+                {
+                    int minX = w, maxX = -1;
+                    xStart = Math.Max(0, xStart);
+                    xEnd = Math.Min(w - 1, xEnd);
+                    for (int x = xStart; x <= xEnd; x++)
+                    {
+                        if (pixels[row * w + x].G < gThreshold)
+                            continue;
+                        minX = Math.Min(minX, x);
+                        maxX = Math.Max(maxX, x);
+                    }
+                    return (minX, maxX);
+                }
+
+                // 1) Open sharp turns (ViewWidthQn = 16, both DiscardAfterStop = true and false).
+                foreach (bool discardAfterStop in new[] { true, false })
+                {
+                    mod.DiscardAfterStop = discardAfterStop;
+                    track.TrackProps.SpatialProps.ViewWidthQn = 16f;
+                    var pixels = RenderSquareAspectTrack(gds, project, track, true, out int w, out int h);
+                    var b = LitBounds(pixels, w, h, threshold: 40);
+                    Assert.True(b.MaxX > b.MinX && b.MaxY > b.MinY);
+
+                    int peakTop = b.MinY;
+                    var (peakApexL, peakApexR) = RowSpanInWindow(pixels, w, peakTop + 1, b.MinX, b.MaxX);
+                    int peakCenterX = (peakApexL + peakApexR) / 2;
+
+                    // At ~80% of one radius (~16px on 800x450) below the peak apex, the old round join
+                    // painted a flat horizontal unmodulated bar (R≈200+) all the way across the
+                    // semicircle; with centerline-distance shading, the outer flanks are green (low R)
+                    // while the center stays bright (high R).
+                    int probeY = peakTop + 16;
+                    var (probeL, probeR) = RowSpanInWindow(pixels, w, probeY, peakCenterX - 60, peakCenterX + 60);
+                    Assert.True(probeR - probeL >= 30, $"expected wide peak at y={probeY}");
+                    byte centerR = pixels[probeY * w + peakCenterX].R;
+                    byte leftEdgeR = pixels[probeY * w + (probeL + 3)].R;
+                    byte rightEdgeR = pixels[probeY * w + (probeR - 3)].R;
+                    Assert.True(centerR >= 160, $"discard={discardAfterStop}: peak center should stay bright, got R={centerR}");
+                    Assert.True(leftEdgeR <= 80, $"discard={discardAfterStop}: peak left flank should modulate green, got R={leftEdgeR}");
+                    Assert.True(rightEdgeR <= 80, $"discard={discardAfterStop}: peak right flank should modulate green, got R={rightEdgeR}");
+
+                    // No hard seam step across the interior of the outer peak cap (staying clear of
+                    // the 1.5px FadeOut antialiasing rim, which fades back toward the base color
+                    // when DiscardAfterStop is false). The old shader jumped > 120 in R across the
+                    // round-join chord and arc edges right through the interior of the turn.
+                    int maxPeakStep = 0;
+                    for (int y = peakTop + 5; y <= peakTop + 22; y++)
+                    {
+                        var (lx, rx) = RowSpanInWindow(pixels, w, y, peakCenterX - 50, peakCenterX + 50);
+                        for (int x = lx + 5; x <= rx - 5; x++)
+                        {
+                            var here = pixels[y * w + x];
+                            var right = pixels[y * w + (x + 1)];
+                            var below = pixels[(y + 1) * w + x];
+                            if (here.G >= 200 && right.G >= 200)
+                                maxPeakStep = Math.Max(maxPeakStep, Math.Abs(here.R - right.R));
+                            if (here.G >= 200 && below.G >= 200)
+                                maxPeakStep = Math.Max(maxPeakStep, Math.Abs(here.R - below.R));
+                        }
+                    }
+                    Assert.True(maxPeakStep <= 35,
+                        $"discard={discardAfterStop}: sharp shading seam inside peak round join (max adjacent dR={maxPeakStep}).");
+
+                    // Same check for the bottom valley (unique lowest feature at b.MaxY).
+                    int valleyBot = b.MaxY;
+                    var (valApexL, valApexR) = RowSpanInWindow(pixels, w, valleyBot - 1, b.MinX, b.MaxX);
+                    int valleyCenterX = (valApexL + valApexR) / 2;
+                    int vProbeY = valleyBot - 16;
+                    var (vL, vR) = RowSpanInWindow(pixels, w, vProbeY, valleyCenterX - 60, valleyCenterX + 60);
+                    Assert.True(vR - vL >= 30, $"expected wide valley at y={vProbeY}, span=[{vL}..{vR}]");
+                    Assert.True(pixels[vProbeY * w + valleyCenterX].R >= 160,
+                        $"discard={discardAfterStop}: valley center should stay bright, got R={pixels[vProbeY * w + valleyCenterX].R}");
+                    Assert.True(pixels[vProbeY * w + (vL + 3)].R <= 80,
+                        $"discard={discardAfterStop}: valley left flank should modulate green, got R={pixels[vProbeY * w + (vL + 3)].R}");
+                    Assert.True(pixels[vProbeY * w + (vR - 3)].R <= 80,
+                        $"discard={discardAfterStop}: valley right flank should modulate green, got R={pixels[vProbeY * w + (vR - 3)].R}");
+
+                    int maxValleyStep = 0;
+                    for (int y = valleyBot - 22; y <= valleyBot - 5; y++)
+                    {
+                        var (lx, rx) = RowSpanInWindow(pixels, w, y, valleyCenterX - 50, valleyCenterX + 50);
+                        for (int x = lx + 5; x <= rx - 5; x++)
+                        {
+                            var here = pixels[y * w + x];
+                            var right = pixels[y * w + (x + 1)];
+                            var above = pixels[(y - 1) * w + x];
+                            if (here.G >= 200 && right.G >= 200)
+                                maxValleyStep = Math.Max(maxValleyStep, Math.Abs(here.R - right.R));
+                            if (here.G >= 200 && above.G >= 200)
+                                maxValleyStep = Math.Max(maxValleyStep, Math.Abs(here.R - above.R));
+                        }
+                    }
+                    Assert.True(maxValleyStep <= 35,
+                        $"discard={discardAfterStop}: sharp shading seam inside valley round join (max adjacent dR={maxValleyStep}).");
+                }
+
+                // 2) Stacked vertical turns (ViewWidthQn = 30, 64, 512, 1024): both the outer cap
+                // and the inner rectangular stem plug must modulate horizontally from center to edges,
+                // and DiscardAfterStop = false must never snap outer-rim pixels back to unmodulated white.
+                foreach (float viewWidth in new[] { 30f, 64f, 512f, 1024f })
+                {
+                    foreach (bool discardAfterStop in new[] { true, false })
+                    {
+                        mod.DiscardAfterStop = discardAfterStop;
+                        track.TrackProps.SpatialProps.ViewWidthQn = viewWidth;
+                        var pixels = RenderSquareAspectTrack(gds, project, track, true, out int w, out int h);
+                        var b = LitBounds(pixels, w, h, threshold: 40);
+
+                        int valleyBot = b.MaxY;
+                        var (vApexL, vApexR) = RowSpanInWindow(pixels, w, valleyBot - 1, b.MinX, b.MaxX);
+                        int cx = (vApexL + vApexR) / 2;
+
+                        // Outer cap rim (valleyBot - 3) must be green (low R), never snapped to white.
+                        Assert.True(pixels[(valleyBot - 3) * w + cx].R <= 80,
+                            $"vw={viewWidth}, discard={discardAfterStop}: valley cap rim should be green, got R={pixels[(valleyBot - 3) * w + cx].R}");
+
+                        // Inner stem plug region (~1.25 radii above bottom) must be bright at the horizontal
+                        // center and green on both left and right edges (not a vertical gradient!).
+                        int stemY = valleyBot - 25;
+                        var (sL, sR) = RowSpanInWindow(pixels, w, stemY, cx - 50, cx + 50);
+                        int stemMid = (sL + sR) / 2;
+                        Assert.True(sR - sL >= 28, $"vw={viewWidth}: expected full-width stem at y={stemY}");
+                        Assert.True(pixels[stemY * w + stemMid].R >= 180,
+                            $"vw={viewWidth}, discard={discardAfterStop}: stem plug center should stay bright, got R={pixels[stemY * w + stemMid].R}");
+                        Assert.True(pixels[stemY * w + (sL + 3)].R <= 80,
+                            $"vw={viewWidth}, discard={discardAfterStop}: stem plug left edge should modulate green, got R={pixels[stemY * w + (sL + 3)].R}");
+                        Assert.True(pixels[stemY * w + (sR - 3)].R <= 80,
+                            $"vw={viewWidth}, discard={discardAfterStop}: stem plug right edge should modulate green, got R={pixels[stemY * w + (sR - 3)].R}");
+                    }
+                }
+            }
+            finally
+            {
+                NoteStyle.SetContent(null);
+                NoteStyle.SetProject(null);
+                NoteStyle.SetGraphicsDevice(null);
+                cm?.Dispose();
+                gds?.Release(disposing: true);
+                if (hwnd != IntPtr.Zero)
+                    DestroyWindow(hwnd);
+                TrackView.NumTracks = previousNumTracks;
+                Project.SetDrawHost(null);
+            }
+        }
+
+        [Fact]
+        [Trait("Category", "Integration")]
+        public void Hardware_round_join_preserves_signed_side_for_asymmetric_origin_modulation()
+        {
+            string contentRoot = EnsureContentRoot();
+            Project.SetDrawHost(new FakeSongDrawHost());
+            var previousNumTracks = TrackView.NumTracks;
+            IntPtr hwnd = IntPtr.Zero;
+            GraphicsDeviceService gds = null;
+            ContentManager cm = null;
+            try
+            {
+                var project = BuildZigzagSharpTurnProject();
+                project.CreateTrackViews(2, eraseCurrent: true);
+                var track = project.TrackViews[1];
+                track.TrackProps.StyleProps.Type = NoteStyleType.Line;
+                var lineStyle = track.TrackProps.StyleProps.GetLineStyle();
+                lineStyle.LineWidth = 50;
+                lineStyle.HlSize = 0;
+                lineStyle.AddModEntry(selectItem: true, "TopGreen");
+                var mod = lineStyle.SelectedModEntry;
+                // Origin.y = 0: normPos.y == 0 (bottom / valley outer edge) stays white (R≈255),
+                // normPos.y == 1 (top / peak outer edge) modulates to green (R≈0).
+                mod.XOrigin = 0.5f;
+                mod.YOrigin = 0f;
+                mod.XOriginEnable = false;
+                mod.YOriginEnable = true;
+                mod.ColorDestEnable = true;
+                mod.ColorDest = new Microsoft.Xna.Framework.Color(0, 255, 0, 255);
+                mod.Start = 0;
+                mod.Stop = 1;
+                mod.FadeIn = 1;
+                mod.FadeOut = 0;
+                mod.Power = 1;
+                mod.DiscardAfterStop = false;
+                ApplyFlatWhiteMaterialAndLight(project, track);
+
+                hwnd = CreateHostWindow();
+                gds = GraphicsDeviceService.AddRef(hwnd, 64, 64);
+                var svc = new ServiceContainer();
+                svc.AddService<IGraphicsDeviceService>(gds);
+                cm = new ContentManager(svc, contentRoot);
+
+                NoteStyle.SetGraphicsDevice(gds.GraphicsDevice);
+                NoteStyle.SInitAllStyles();
+                NoteStyle.SetContent(cm);
+                NoteStyle.SetProject(project);
+                project.NormSongPos = 2880.0 / 6720.0;
+
+                foreach (float viewWidth in new[] { 16f, 128f })
+                {
+                    track.TrackProps.SpatialProps.ViewWidthQn = viewWidth;
+                    var pixels = RenderSquareAspectTrack(gds, project, track, true, out int w, out int h);
+                    var b = LitBounds(pixels, w, h, threshold: 40);
+
+                    // Peak outer rim (unique topmost feature at b.MinY) is the normPos.y==1 edge -> green.
+                    int peakTop = b.MinY;
+                    int plx = w, prx = -1;
+                    for (int x = b.MinX; x <= b.MaxX; x++)
+                    {
+                        if (pixels[(peakTop + 1) * w + x].G < 40) continue;
+                        plx = Math.Min(plx, x);
+                        prx = Math.Max(prx, x);
+                    }
+                    int peakCx = (plx + prx) / 2;
+                    var peakRim = pixels[(peakTop + 3) * w + peakCx];
+                    Assert.True(peakRim.R <= 60 && peakRim.G >= 200,
+                        $"vw={viewWidth}: peak outer rim (normPos.y=1) should be green, got ({peakRim.R},{peakRim.G},{peakRim.B})");
+
+                    // Valley outer rim (unique bottommost feature at b.MaxY) is the normPos.y==0 edge -> white.
+                    int valleyBot = b.MaxY;
+                    int vlx = w, vrx = -1;
+                    for (int x = b.MinX; x <= b.MaxX; x++)
+                    {
+                        if (pixels[(valleyBot - 1) * w + x].G < 40) continue;
+                        vlx = Math.Min(vlx, x);
+                        vrx = Math.Max(vrx, x);
+                    }
+                    int valleyCx = (vlx + vrx) / 2;
+                    var valleyRim = pixels[(valleyBot - 3) * w + valleyCx];
+                    Assert.True(valleyRim.R >= 200 && valleyRim.G >= 200 && valleyRim.B >= 200,
+                        $"vw={viewWidth}: valley outer rim (normPos.y=0) should stay white, got ({valleyRim.R},{valleyRim.G},{valleyRim.B})");
+                }
+            }
+            finally
+            {
+                NoteStyle.SetContent(null);
+                NoteStyle.SetProject(null);
+                NoteStyle.SetGraphicsDevice(null);
+                cm?.Dispose();
+                gds?.Release(disposing: true);
+                if (hwnd != IntPtr.Zero)
+                    DestroyWindow(hwnd);
+                TrackView.NumTracks = previousNumTracks;
+                Project.SetDrawHost(null);
+            }
+        }
     }
 }

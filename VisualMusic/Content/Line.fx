@@ -534,6 +534,84 @@ LineOutput DS(PatchConstants constants, float2 domainLocation : SV_DomainLocatio
 	return output;
 }
 
+float signedCbrt(float x)
+{
+	float a = abs(x);
+	return a < 1e-20f ? 0.0f : sign(x) * pow(a, 1.0f / 3.0f);
+}
+
+// Distance from q to the horizontal-tangent half-parabola C(u) = (arm.x * u, arm.y * u^2)
+// for u >= 0. Because the curve is scale-invariant in the sample height along the parabola,
+// a join baked at one LineWidth still traces the same centerline after LineWidth or
+// ViewWidthQn changes.
+float distToHalfParabola(float2 q, float2 arm)
+{
+	// Stationary points of |C(u) - q|^2 solve:
+	//   2 * ay^2 * u^3 + (ax^2 - 2 * ay * q.y) * u - ax * q.x = 0.
+	float ax = arm.x;
+	float ay = arm.y;
+	float a = 2.0f * ay * ay;
+	float b = ax * ax - 2.0f * ay * q.y;
+	float c = -ax * q.x;
+	float bestDistSq = dot(q, q); // u = 0 endpoint (the extremum itself)
+
+	// Nearly-linear regime (including ay == 0): avoids p3^3 overflow and Cardano
+	// cancellation while reaching full float32 accuracy in one Newton step.
+	if (b > 1e-12f)
+	{
+		float u0 = -c / b;
+		if (a * u0 * u0 < 1e-3f * b)
+		{
+			float df = 3.0f * a * u0 * u0 + b;
+			float u = u0 - ((a * u0 * u0 + b) * u0 + c) / df;
+			u = max(u, 0.0f);
+			float2 d = float2(ax * u, ay * u * u) - q;
+			return sqrt(max(min(bestDistSq, dot(d, d)), 0.0f));
+		}
+	}
+	if (a < 1e-12f)
+		return sqrt(max(bestDistSq, 0.0f));
+
+	float p = b / a;
+	float r = c / a;
+	float p3 = p / 3.0f;
+	float r2 = r * 0.5f;
+	float p3Cube = p3 * p3 * p3;
+	float disc = r2 * r2 + p3Cube;
+
+	if (disc >= 0.0f)
+	{
+		float sq = sqrt(disc);
+		float u = signedCbrt(-r2 + sq) + signedCbrt(-r2 - sq);
+		float df = 3.0f * a * u * u + b;
+		if (abs(df) > 1e-12f)
+			u -= ((a * u * u + b) * u + c) / df;
+		u = max(u, 0.0f);
+		float2 d = float2(ax * u, ay * u * u) - q;
+		bestDistSq = min(bestDistSq, dot(d, d));
+	}
+	else
+	{
+		float rho = sqrt(max(-p3Cube, 0.0f));
+		float cosPhi = clamp(-r2 / max(rho, 1e-20f), -1.0f, 1.0f);
+		float phi3 = acos(cosPhi) / 3.0f;
+		float m = 2.0f * sqrt(max(-p3, 0.0f));
+
+		float u0 = max(m * cos(phi3), 0.0f);
+		float2 d0 = float2(ax * u0, ay * u0 * u0) - q;
+		bestDistSq = min(bestDistSq, dot(d0, d0));
+
+		float u1 = max(m * cos(phi3 + 2.09439510f), 0.0f);
+		float2 d1 = float2(ax * u1, ay * u1 * u1) - q;
+		bestDistSq = min(bestDistSq, dot(d1, d1));
+
+		float u2 = max(m * cos(phi3 + 4.18879020f), 0.0f);
+		float2 d2 = float2(ax * u2, ay * u2 * u2) - q;
+		bestDistSq = min(bestDistSq, dot(d2, d2));
+	}
+	return sqrt(max(bestDistSq, 0.0f));
+}
+
 float4 PS(in LineOutput IN) : COLOR0
 {
 	float3 lightingNormal;
@@ -551,15 +629,11 @@ float4 PS(in LineOutput IN) : COLOR0
 	lightingNormal = normalize(lightingNormal);
     float4 color = getPixelColor(Color, IN.texCoords, IN.texCoords2);
 		
-	float3 normal = normalize(IN.normal);
-	float3 tPos = IN.rawPos - IN.center;
-	float normDistFromEdge = dot(tPos, normal) / Radius * 0.5f + 0.5f;
 	float2 joinOffset = IN.rawPos.xy - IN.center.xy;
 	float2 normPos = IN.normPos;
-	IN.rawPos.x -= SongPos;
-	color = modulate(normPos, IN.worldSize, color, lightingNormal, IN.rawPos);
 	float side = normPos.y * 2 - 1;
 	float normDistFromCenter = abs(side);
+	bool clipDiscard = false;
 	if (IN.capAmount < -0.5f)
 	{
 		// Exterior circular sector plus, once the arms stack, a rectangular stem
@@ -568,35 +642,69 @@ float4 PS(in LineOutput IN) : COLOR0
 		// (same brim). Open bends keep the inner empty so the arch stays hollow.
 		// Both regions are measured from the cap's center on the stem, not from
 		// the join point the arms meet at.
-		joinOffset.x -= IN.roundJoinCoords.z;
-		float d = length(joinOffset);
+		float2 shiftedOffset = joinOffset;
+		shiftedOffset.x -= IN.roundJoinCoords.z;
+		float d = length(shiftedOffset);
 		float2 inward = IN.joinArmIn + IN.joinArmOut;
-		bool inner = length(inward) > 0.000001f && dot(joinOffset, inward) > 0;
+		bool inner = length(inward) > 0.000001f && dot(shiftedOffset, inward) > 0;
 		float outerRadius = Radius + IN.roundJoinCoords.x;
 		float stacked = saturate(IN.roundJoinCoords.y);
 		if (outerRadius < 0.0001f)
-			discard;
-		if (inner)
 		{
-			if (stacked < 0.5f)
-				discard;
-			if (abs(joinOffset.x) > outerRadius || abs(joinOffset.y) > outerRadius)
-				discard;
-			normDistFromCenter = abs(joinOffset.x) / outerRadius;
+			clipDiscard = true;
 		}
 		else
 		{
-			normDistFromCenter = d / outerRadius;
-			if (normDistFromCenter > 1)
-				discard;
+			float clipDist = d / outerRadius;
+			if (inner)
+			{
+				if (stacked < 0.5f
+					|| abs(shiftedOffset.x) >= outerRadius
+					|| abs(shiftedOffset.y) > outerRadius)
+					clipDiscard = true;
+				if (stacked >= 0.5f)
+					clipDist = abs(shiftedOffset.x) / outerRadius;
+			}
+			else if (clipDist >= 1)
+			{
+				clipDiscard = true;
+			}
+
+			// Report distance from the incoming/outgoing centerline curves rather than
+			// the bounding quad's vertical domainLocation.y or a single point at the
+			// extremum, so edge modulation matches the swept arms seamlessly on both
+			// open bends and stacked vertical turns. Defer clip discards until after
+			// modulate() so fwidth(normPos) stays valid across helper lanes.
+			float safeRadius = max(Radius, 0.000001f);
+			float2 qNorm = joinOffset / safeRadius;
+			float2 armInNorm = IN.joinArmIn / safeRadius;
+			float2 armOutNorm = IN.joinArmOut / safeRadius;
+			float curveDist = min(
+				distToHalfParabola(qNorm, armInNorm),
+				distToHalfParabola(qNorm, armOutNorm));
+			normDistFromCenter = min(curveDist, clipDist);
+			float outwardSign = inward.y < 0 ? 1.0f : -1.0f;
+			bool insideIn = qNorm.x <= 0
+				&& (qNorm.y * outwardSign) * (armInNorm.x * armInNorm.x)
+					< (armInNorm.y * outwardSign) * (qNorm.x * qNorm.x);
+			bool insideOut = qNorm.x >= 0
+				&& (qNorm.y * outwardSign) * (armOutNorm.x * armOutNorm.x)
+					< (armOutNorm.y * outwardSign) * (qNorm.x * qNorm.x);
+			float sideSign = (insideIn || insideOut) ? -outwardSign : outwardSign;
+			normPos.y = 0.5f + sideSign * 0.5f * normDistFromCenter;
 		}
 	}
 	else if (IN.capAmount > 0)
 	{
 		normDistFromCenter = sqrt(side * side + IN.capAmount * IN.capAmount);
 		if (normDistFromCenter > 1)
-			discard;
+			clipDiscard = true;
 	}
+
+	IN.rawPos.x -= SongPos;
+	color = modulate(normPos, IN.worldSize, color, lightingNormal, IN.rawPos);
+	if (clipDiscard)
+		discard;
 	if (IN.edgeBlurMask > 0.999f)
 		color = blurEdgeDistance(color, normDistFromCenter);
 	// Overlapping stroke parts are resolved by a first-fragment-wins stencil, so a
