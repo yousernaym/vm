@@ -51,13 +51,13 @@ namespace VisualMusic
         public bool? SquareAspect { get; set; } = false;
         public bool? ColorDestEnable { get; set; } = false;
         public bool? AlphaDestEnable { get; set; } = false;
-        public bool? AngleDestEnable { get; set; } = false;
+        public bool? AngleDestEnable { get; set; } = true;
         public Color? ColorDest { get; set; } = Color.White;
         public int? AngleDest { get; set; } = 45;
         public float RadAngleDest => (float)AngleDest * (float)Math.PI / 180;
         public float? Start { get; set; } = 0;
         public float? Stop { get; set; } = 1;
-        public float? FadeIn { get; set; } = 0;
+        public float? FadeIn { get; set; } = 1;
         public float? FadeOut { get; set; } = 0;
         public float? Power { get; set; } = 1;
         public bool? DiscardAfterStop { get; set; } = true;

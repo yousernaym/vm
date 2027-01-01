@@ -618,10 +618,11 @@ namespace VisualMusic.Tests
 
                         // Remaining modulation checkboxes: ModAngleDestEnable, ModDiscardAfterStop, ModInvert
                         var angleCb = checkboxes["ModAngleDestEnable"];
-                        ClickCheckBox(angleCb);
                         Assert.True(angleCb.IsChecked);
-                        Assert.True(t1Line.SelectedModEntry.AngleDestEnable);
-                        Assert.True(t2Line.SelectedModEntry.AngleDestEnable);
+                        ClickCheckBox(angleCb);
+                        Assert.False(angleCb.IsChecked);
+                        Assert.False(t1Line.SelectedModEntry.AngleDestEnable);
+                        Assert.False(t2Line.SelectedModEntry.AngleDestEnable);
 
                         var discardCb = checkboxes["ModDiscardAfterStop"];
                         Assert.True(discardCb.IsChecked);
@@ -886,6 +887,29 @@ namespace VisualMusic.Tests
                         FlushDispatcher();
                     }
                 });
+            }
+            finally
+            {
+                Project.SetDrawHost(null);
+                TrackView.NumTracks = previousNumTracks;
+            }
+        }
+
+        [Fact]
+        public void New_modulation_defaults_fade_in_to_1_and_enables_angle()
+        {
+            var previousNumTracks = TrackView.NumTracks;
+            Project.SetDrawHost(new FakeSongDrawHost());
+            try
+            {
+                var project = ProjectWithTracks(2);
+                var barStyle = project.TrackViews[1].TrackProps.StyleProps.GetBarStyle();
+                barStyle.AddModEntry(true);
+
+                var entry = barStyle.SelectedModEntry;
+                Assert.NotNull(entry);
+                Assert.Equal(1f, entry.FadeIn);
+                Assert.True(entry.AngleDestEnable);
             }
             finally
             {
